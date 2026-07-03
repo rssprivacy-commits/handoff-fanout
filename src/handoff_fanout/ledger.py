@@ -66,11 +66,7 @@ STATE_UNVERIFIABLE = "UNVERIFIABLE"
 
 COVERED_KINDS: frozenset[str] = frozenset(
     {
-        "queue.md",
-        "queue.singlepane",
         "queue.done",
-        "queue.BLOCKED.md",
-        "ack.worktree",
         "ack.queued",
         "ack.singlepane_busy",
         "ack.old_ready",
@@ -79,9 +75,6 @@ COVERED_KINDS: frozenset[str] = frozenset(
         "batch.sub.done",
         "batch.sub.blocked",
         "batch.sub.env",
-        "batch.fanin_env",
-        "batch.corrupted",
-        "batch.fanin_triggered",
     }
 )
 
@@ -98,7 +91,58 @@ UNVERIFIABLE_KINDS: dict[str, list[str]] = {
     # `mv "$LAUNCHED_FILE" "$URI_FILE"` on a retry/defer path. python-side coverage alone
     # can never make this kind's on-disk state fully explained; per AC-1 any uncovered
     # possible writer forces the WHOLE kind to UNVERIFIABLE, not just the delete side.
-    "queue.uri": ["out-of-band: install/auto-continue.sh (bash) mv's queue/<task>.uri -> launched/<task>-*.txt on dispatch (and back, on retry)"],
+    "queue.uri": [
+        "out-of-band: install/auto-continue.sh (bash) mv's queue/<task>.uri -> launched/<task>-*.txt on dispatch (and back, on retry)",
+        "python-uncovered: watchdog.py _dump_degraded_fan_in (mode 3) atomic_replace's the fan-in queue/<task>.uri directly, bypassing the ledger= facade",
+    ],
+    # P1-A (fix2 re-audit): the census's original wide-scan self-proof (§3) filtered wide
+    # hits by MODULE membership ("outside dump.py/spawn.py ⇒ automatically 1b, doesn't
+    # affect 1a scope") — that is the wrong test. Coverage is a property of (kind × op),
+    # not of which module happens to call the primitive: watchdog.py is a python, in-scope-
+    # adjacent module that reaches several of dump.py's own in-scope KINDS through call
+    # sites that never pass `ledger=` / never thread `cfg` through — see
+    # docs/ledger-writer-census.md §3 for the corrected self-proof method and the full
+    # per-call-site evidence. Every kind below was previously (wrongly) COVERED.
+    "queue.md": [
+        "python-uncovered: watchdog.py _dump_degraded_fan_in (mode 3, watchdog.py:303) "
+        "atomic_replace's queue/<fan_in_task>.md directly — no ledger= kwarg, bypasses the "
+        "facade dump.py's own happy-path write goes through",
+    ],
+    "queue.BLOCKED.md": [
+        "out-of-band: templates.py:165/:176/:482 teaches the AI session to hand-write "
+        "queue/<task>.BLOCKED.md (echo instructions + a heredoc), never through the facade",
+        "python-uncovered: watchdog.py _mark_orphan (mode 5, watchdog.py:840) "
+        "write_with_fsync's queue/<task>.BLOCKED.md directly — no ledger= kwarg",
+    ],
+    "ack.worktree": [
+        "python-uncovered: worktree.py gc (worktree.py:1387, :1410) bare "
+        "`.unlink(missing_ok=True)`'s the ack/<task>.worktree sidecar on reclaim — never "
+        "routed through ledger_unlink()",
+    ],
+    "queue.singlepane": [
+        "python-uncovered: gc_singlepane.py `_quarantine()` (gc_singlepane.py:211) "
+        "`shutil.move`'s the queue/<task>.singlepane sidecar into `_gc_quarantine/` "
+        "(op=quarantine) — never routed through the facade",
+    ],
+    "batch.corrupted": [
+        "python-uncovered: watchdog.py's own manifest precheck (watchdog.py:143, "
+        "`dump.load_manifest(batch_dir)`) never threads `cfg` through, so a manifest-parse "
+        "failure detected THERE never builds a ledger ref (dump.py's own docstring on "
+        "load_manifest already flags this as skipped, but the kind was still marked "
+        "covered — inconsistent with AC-1)",
+    ],
+    "batch.fanin_env": [
+        "python-uncovered: watchdog.py _dump_degraded_fan_in (mode 3, watchdog.py:278) "
+        "calls dump.write_role_env(batch_dir / \"fan-in.env\", ...) without a `ledger=` "
+        "kwarg, bypassing the facade",
+    ],
+    "batch.fanin_triggered": [
+        "python-uncovered create: watchdog.py mode 3 timeout path (watchdog.py:219) "
+        "`atomic.atomic_create(batch_dir / \"_fanin_triggered\")` with no ledger= kwarg",
+        "python-uncovered delete: watchdog.py mode 2 stale-heartbeat reset "
+        "(watchdog.py:180) bare `.unlink()`'s the same marker before re-triggering, never "
+        "routed through any facade",
+    ],
 }
 
 # kind -> (subdir, filename template). Drives both the real facade call sites' kind
@@ -263,6 +307,40 @@ def is_spool_ready_cached(home: Path, project: str) -> bool:
 # ─── append (the single O_APPEND write, design §3.1) ─────────────────────────────
 
 
+def _seal_short_write(fd: int, written: int) -> str:
+    """Best-effort damage control for a short ``os.write`` to the ``O_APPEND`` ledger fd
+    (P1-D: an un-truncated partial line would sit at the tail with no trailing newline,
+    so the NEXT successful append glues onto it — one unparseable line instead of two
+    good ones being separated by a corrupt one).
+
+    1. Try to ``ftruncate`` back to the offset the file was at right before THIS write.
+       Derived as ``current_size - written`` (never a separately-captured pre-write
+       ``fstat``): a single ``os.write`` on an ``O_APPEND`` fd is atomically positioned at
+       whatever was EOF the instant it ran, so subtracting exactly what WE wrote recovers
+       that instant's EOF without an earlier (racy, could be stale vs. a concurrent
+       appender) snapshot. Success = as if this append never touched the file.
+    2. If truncate fails, seal with a trailing newline instead — the partial (still
+       corrupt) line at least owns its own line and can never glue onto whatever the next
+       successful append writes.
+    3. If BOTH fail, there is nothing left to do locally; the caller's spool record is
+       tagged ``partial_bytes_left`` so an operator / verify consumer knows raw, unsealed
+       partial bytes remain in ``events.jsonl``.
+
+    Returns a short tag folded into the spool's ``err`` field by the caller.
+    """
+    try:
+        current_size = os.fstat(fd).st_size
+        os.ftruncate(fd, current_size - written)
+        return "truncated"
+    except OSError:
+        pass
+    try:
+        os.write(fd, b"\n")
+        return "sealed-with-newline"
+    except OSError:
+        return "partial_bytes_left"
+
+
 def _append_line(home: Path, project: str, line: bytes, *, task: str, relpath: str) -> None:
     """Single bounded ``os.write`` to an ``O_APPEND`` fd. On ANY failure, falls back to
     the structured spool — never raises into the caller (fail-open, but auditable)."""
@@ -273,7 +351,8 @@ def _append_line(home: Path, project: str, line: bytes, *, task: str, relpath: s
         try:
             written = os.write(fd, line)
             if written != len(line):
-                raise OSError(f"short write to {path}: {written}/{len(line)} bytes")
+                outcome = _seal_short_write(fd, written)
+                raise OSError(f"short write to {path}: {written}/{len(line)} bytes ({outcome})")
         finally:
             os.close(fd)
     except OSError as e:
@@ -471,23 +550,31 @@ def ledger_write_text(
 # ─── replay ──────────────────────────────────────────────────────────────────────
 
 
-def replay(home: Path, project: str) -> tuple[dict[str, dict], bool]:
+def replay(home: Path, project: str) -> tuple[dict[str, dict], bool, int]:
     """Fold ``ledger/events.jsonl`` into ``{relpath: last_state}`` by PHYSICAL FILE ORDER
-    (``ts`` is diagnostic only — design §3.1). Returns ``(state, torn_tail)``: a torn
-    (unparseable) FINAL line is tolerated (a crash mid-``os.write`` truncates only the
-    file's tail, never an earlier line, because every append is one bounded single
-    ``os.write`` — design §3.1's short-write argument); a torn line anywhere else is
-    defensively skipped without raising but does NOT set ``torn_tail`` (unexpected;
-    verify's caller may want to investigate separately, but replay must never crash)."""
+    (``ts`` is diagnostic only — design §3.1). Returns ``(state, torn_tail, corrupt_lines)``:
+
+    * ``torn_tail`` — the FINAL line was unparseable. Tolerated as the expected shape of a
+      crash mid-``os.write`` (truncates only the file's tail, never an earlier line,
+      because every append is one bounded single ``os.write`` — design §3.1's short-write
+      argument): the file is still trustworthy for every line before it.
+    * ``corrupt_lines`` — P1-D: total count of unparseable lines at ANY position (this
+      INCLUDES a torn tail, so ``torn_tail is True`` implies ``corrupt_lines >= 1``, never
+      the other way only). A corrupt line that is NOT the tail is real, unexplained
+      corruption sitting between two otherwise-good lines — previously this was
+      "defensively skipped" with no signal at all, letting the neighboring good event's
+      verify report a false OK. replay() itself never raises on either case; the caller
+      (:func:`verify`) is the one that turns a nonzero ``corrupt_lines`` into DEGRADED."""
     path = ledger_path(home, project)
     state: dict[str, dict] = {}
     if not path.exists():
-        return state, False
+        return state, False, 0
     raw = path.read_bytes()
     lines = raw.split(b"\n")
     if lines and lines[-1] == b"":
         lines = lines[:-1]  # the expected trailing newline
     torn_tail = False
+    corrupt_lines = 0
     last_idx = len(lines) - 1
     for i, raw_line in enumerate(lines):
         if not raw_line.strip():
@@ -495,6 +582,7 @@ def replay(home: Path, project: str) -> tuple[dict[str, dict], bool]:
         try:
             event = json.loads(raw_line)
         except json.JSONDecodeError:
+            corrupt_lines += 1
             if i == last_idx:
                 torn_tail = True
             continue
@@ -511,7 +599,7 @@ def replay(home: Path, project: str) -> tuple[dict[str, dict], bool]:
             "exists": op not in (OP_DELETE, OP_QUARANTINE),
             "source": event.get("source"),
         }
-    return state, torn_tail
+    return state, torn_tail, corrupt_lines
 
 
 def tail(home: Path, project: str, n: int = 20) -> list[dict]:
@@ -597,7 +685,8 @@ def verify(home: Path, project: str, task: str) -> dict:
 
         {
           "project": ..., "task": ..., "epoch": <int>,
-          "torn_tail": bool, "spool_entries": <int for this task>,
+          "torn_tail": bool, "corrupt_lines": <int, project-wide, includes a torn tail>,
+          "spool_entries": <int for this task>,
           "spool_overflow": bool,
           "manual_events": <int for this task — `handoff ledger append` count, informational
                             only, never changes the state below (P2-7)>,
@@ -610,7 +699,7 @@ def verify(home: Path, project: str, task: str) -> dict:
           }
         }
     """
-    ledger_state, torn_tail = replay(home, project)
+    ledger_state, torn_tail, corrupt_lines = replay(home, project)
     ledger_for_task = {rp: e for rp, e in ledger_state.items() if e.get("task") == task}
     actual = _scan_actual(home, project, task)
 
@@ -680,7 +769,12 @@ def verify(home: Path, project: str, task: str) -> dict:
             ):
                 mismatch.append(rp)
         clean = not (extra or missing or mismatch)
-        degraded_signal = spool_entries_for_task > 0 or torn_tail or overflow
+        # P1-D: any unparseable line anywhere in this project's events.jsonl (not just a
+        # torn TAIL) taints every kind's verify for this project — `corrupt_lines` already
+        # counts a torn tail too, so `torn_tail` is a strict subset; kept explicit below
+        # for readability/self-documentation, not because it adds a case corrupt_lines
+        # doesn't already cover.
+        degraded_signal = spool_entries_for_task > 0 or torn_tail or overflow or corrupt_lines > 0
         if clean and not degraded_signal:
             state = STATE_OK
         else:
@@ -698,6 +792,7 @@ def verify(home: Path, project: str, task: str) -> dict:
         "task": task,
         "epoch": _read_epoch(home, project),
         "torn_tail": torn_tail,
+        "corrupt_lines": corrupt_lines,
         "spool_entries": spool_entries_for_task,
         "spool_overflow": overflow,
         "manual_events": manual_events,
