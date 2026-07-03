@@ -200,64 +200,183 @@ def precheck_dir(project: str) -> Path:
 # commands consult it ONLY when the caller omits BOTH ``--project`` and ``--workspace``
 # (an explicit value on either flag always wins — unchanged, existing behaviour).
 #
-# Deliberately a single FLAT FILE per task directly under ``$HANDOFF_HOME`` — NOT a
-# per-project directory (the whole point is looking this up BEFORE ``project`` is
-# known — that's exactly the piece missing when only ``--task`` is given) and NOT a
-# new top-level DIRECTORY either: several existing project-enumeration loops
-# (watchdog.py / dump.py / prune.py / gc_singlepane.py / worktree.py / reclaim.py)
-# treat every top-level entry of ``$HANDOFF_HOME`` as a project directory, skipping
-# only a small named set (``locks`` / ``_recovery`` / ...) — a new directory here
-# would show up as a bogus empty "project" in ``handoff worktree`` / reclaim scans.
-# A flat file is invisible to every one of them (they all filter ``is_dir()``), so
-# this stays a surgical, zero-blast-radius addition that touches no file outside
-# this module + its own callers.
-def _task_context_path(task: str) -> Path:
-    return _config.home_dir() / f".task-context.{task}.json"
+# v2 (post external-review fix — a flat ``$HANDOFF_HOME``-level file keyed by task id
+# ALONE was rejected: two DIFFERENT projects racing the same task slug — a realistic
+# name collision, e.g. both picking "q2-sec-audit" — would silently clobber each
+# other's cache, and a later omitted-args call could then write audit findings into
+# the WRONG project's workspace. That is exactly the "silent cross-project write"
+# this engine's own design principles forbid elsewhere (config.py's "never guess a
+# mode" — the isolation-mode accessor returns ``None`` rather than pick one).
+#
+# Fixed by keying the cache per-PROJECT (``home/<project>/context/<task>.json`` —
+# the SAME per-project directory convention as ``precheck_dir``/``locks_dir``; two
+# projects physically cannot collide, each writes only its own file) and, on the
+# read side (which does not know ``project`` yet — that is the entire point), by
+# SCANNING every project's own cache for the task id and returning a match ONLY when
+# EXACTLY ONE project has one. Two (or more) projects racing the same task slug is
+# then a detected AMBIGUITY, not a silent pick: ``load_task_context`` returns
+# ``None`` and the caller falls through to the pre-existing cwd-default resolution
+# (always safe — that is what every call already did before this feature existed).
+#
+# v3 (post workflows deep-review, same round): two more gaps closed —
+#   * ``write_task_context`` now takes the SAME per-(project, task) directory lock
+#     ``append_disposition``/``append_dispositions_batch`` already use for their
+#     write-side critical section. ``atomic_replace`` alone guarantees the FILE is
+#     never torn/corrupted, but says nothing about which of two concurrent writers
+#     for the identical (project, task) "wins" — the lock makes that a serialized,
+#     one-at-a-time write instead of raw filesystem-timing luck. Reads stay
+#     lock-free (mirrors ``load_dispositions`` having none while its writers do) —
+#     ``atomic_replace`` already guarantees a reader never observes a torn file.
+#   * ``load_task_context`` now enforces ``TASK_CONTEXT_TTL_SECONDS`` against the
+#     recorded ``written_at``: a cache past its TTL is treated exactly like an
+#     absent one (``None`` → the caller's existing cwd-default fallback), with a
+#     loud WARN so a stale-cache miss is observable, not silent. Without this, a
+#     multi-day-old leftover (workspace never moved, so the existing
+#     workspace.exists() staleness check alone would NOT catch it) would still be
+#     trusted as current — the same "silently trust an old resolution" risk class
+#     as the cross-project collision, just via staleness instead of ambiguity.
+def context_dir(project: str) -> Path:
+    """Per-project directory for the --task context cache."""
+    return _config.home_dir() / project / "context"
+
+
+def _task_context_path(project: str, task: str) -> Path:
+    return context_dir(project) / f"{task}.json"
+
+
+# How long a cached (project, workspace) resolution is trusted before it's treated
+# as absent. 24h: generous enough to cover a single audit-collection session for one
+# task (precheck -> audit-run -> N re-audits -> audit-disposition x M ->
+# audit-close can span a full workday with breaks) while still bounding how long a
+# stale/leftover cache can silently keep steering omitted-args calls.
+TASK_CONTEXT_TTL_SECONDS = 24 * 60 * 60
 
 
 def write_task_context(task: str, project: str, workspace: Path) -> None:
     """Best-effort cache write — NEVER raises (a cache-write failure must never fail
-    the real ``precheck`` invocation that resolved this project/workspace pair)."""
+    the real ``precheck`` invocation that resolved this project/workspace pair).
+
+    Locked per (project, task) — mirrors ``append_disposition`` /
+    ``append_dispositions_batch``'s write-side locking convention, so two racing
+    writers for the SAME (project, task) serialize instead of leaving "whose value
+    wins" to raw filesystem-write-timing.
+    """
+    lock_path = locks_dir(project) / f"{task}.context.lock"
     try:
-        atomic.atomic_replace(
-            _task_context_path(task),
-            json.dumps(
-                {
-                    "task": task,
-                    "project": project,
-                    "workspace": str(workspace),
-                    "written_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                },
-                ensure_ascii=False,
-                sort_keys=True,
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with atomic.acquire_dir_lock(lock_path, retries=5, wait_seconds=0.2):
+            atomic.atomic_replace(
+                _task_context_path(project, task),
+                json.dumps(
+                    {
+                        "task": task,
+                        "project": project,
+                        "workspace": str(workspace),
+                        "written_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                + "\n",
             )
-            + "\n",
-        )
-    except OSError:
+    except (OSError, atomic.LockAcquisitionError):
         pass
 
 
-def load_task_context(task: str) -> tuple[str, Path] | None:
-    """Read back a cached (project, workspace) pair for ``task``, or ``None`` when
-    absent / corrupt / stale. NEVER raises. "Stale" here means the cached workspace
-    path no longer exists on disk — a moved/deleted repo must not silently resurrect
-    a dead default; the caller falls through to its own existing resolution instead."""
+# Top-level dirs under $HANDOFF_HOME that are never a project — mirrors the skip-set
+# every other project-enumeration loop in this codebase already uses (worktree.py's
+# ``_iter_projects`` / reclaim.py / prune.py's ``SPECIAL_DIRS``). Kept local (not
+# imported from those modules) to avoid a new cross-module dependency for one set
+# literal; grow it in lockstep if a sibling module's set ever grows.
+_NON_PROJECT_TOP_LEVEL_DIRS = frozenset({"locks", "_recovery", "_gc_quarantine"})
+
+
+def _candidate_projects(home: Path) -> list[str]:
+    if not home.exists():
+        return []
+    return sorted(
+        p.name for p in home.iterdir() if p.is_dir() and p.name not in _NON_PROJECT_TOP_LEVEL_DIRS
+    )
+
+
+def _load_one_task_context(project: str, task: str) -> tuple[str, Path] | None:
+    """Read + validate ``home/<project>/context/<task>.json``, or ``None`` on any
+    absent / corrupt / mismatched / expired / stale file. NEVER raises. Read-only —
+    deliberately NOT lock-guarded (mirrors ``load_dispositions`` having none while
+    its writer does): ``atomic_replace`` already guarantees a reader never observes
+    a torn/partial file, so there is nothing an extra read-side lock would add."""
     try:
-        data = json.loads(_task_context_path(task).read_text(encoding="utf-8"))
+        data = json.loads(_task_context_path(project, task).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(data, dict):
         return None
-    project = data.get("project")
+    cached_project = data.get("project")
     workspace_raw = data.get("workspace")
-    if not isinstance(project, str) or not project or not TASK_ID_RE.match(project):
+    written_at_raw = data.get("written_at")
+    # The payload's own "project" field must agree with the directory it was found
+    # under — a defensive check against a hand-edited / copy-pasted file, never
+    # trusted on mismatch (never guess which of the two to believe).
+    if not isinstance(cached_project, str) or cached_project != project:
+        return None
+    if not TASK_ID_RE.match(cached_project):
         return None
     if not isinstance(workspace_raw, str) or not workspace_raw:
+        return None
+    if not isinstance(written_at_raw, str):
+        return None
+    try:
+        written_at = datetime.fromisoformat(written_at_raw)
+    except ValueError:
+        return None
+    if written_at.tzinfo is None:
+        written_at = written_at.replace(tzinfo=UTC)
+    age_seconds = (datetime.now(UTC) - written_at).total_seconds()
+    if age_seconds < 0 or age_seconds > TASK_CONTEXT_TTL_SECONDS:
+        sys.stderr.write(
+            f"WARN task-context-expired: {project}/{task} context cache is "
+            f"{age_seconds / 3600:.1f}h old (TTL {TASK_CONTEXT_TTL_SECONDS / 3600:.0f}h) "
+            "— ignoring; pass --project/--workspace explicitly or re-run precheck\n"
+        )
         return None
     workspace = Path(workspace_raw)
     if not workspace.exists():
         return None
     return project, workspace
+
+
+def load_task_context(task: str) -> tuple[str, Path] | None:
+    """Look up the cached (project, workspace) pair for ``task`` WITHOUT already
+    knowing ``project`` — that's the whole point (see module comment above).
+
+    Scans every project's OWN ``context/<task>.json`` (never a shared/global file,
+    so two different projects' caches can never physically collide) and returns a
+    match ONLY when EXACTLY ONE project has a live (non-expired) one. Zero matches
+    → ``None`` (no cache — the pre-existing behaviour). TWO OR MORE matches → also
+    ``None`` (+ a loud WARN naming the colliding projects): that means two
+    independent chains raced the same task slug in different projects, a genuine
+    ambiguity this function REFUSES to guess through (the fix for the reviewed
+    collision: silently picking either would risk writing one project's audit
+    findings into the other's workspace). Either way the caller falls straight
+    through to its own pre-existing cwd-default resolution, which is always safe.
+    """
+    home = _config.home_dir()
+    matches = [
+        (project, result)
+        for project in _candidate_projects(home)
+        if (result := _load_one_task_context(project, task)) is not None
+    ]
+    if len(matches) > 1:
+        colliding = ", ".join(p for p, _ in matches)
+        sys.stderr.write(
+            f"WARN task-context-collision: task {task!r} has a live context cache in "
+            f"{len(matches)} DIFFERENT projects ({colliding}) — refusing to guess which "
+            "one; pass --project/--workspace explicitly\n"
+        )
+        return None
+    if len(matches) != 1:
+        return None
+    return matches[0][1]
 
 
 # ─── §7.8 session fingerprint ───────────────────────────────────────────────

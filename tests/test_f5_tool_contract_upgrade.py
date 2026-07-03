@@ -22,12 +22,14 @@ per-task lock the single-flag path uses (via
 from __future__ import annotations
 
 import json
+import multiprocessing
 import subprocess
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
-from handoff_fanout import codex_audit, handoff_precheck
+from handoff_fanout import atomic, codex_audit, handoff_precheck
 
 PROJECT = "demo"
 TASK = "demo-task"
@@ -91,6 +93,23 @@ def _fixed_disposition(fid="F1", fh_char="a"):
     }
 
 
+def _write_context_worker(home_str: str, task: str, project: str, workspace_str: str) -> None:
+    """Module-level (picklable-for-``spawn``) worker: a genuinely SEPARATE OS process
+    that calls ``write_task_context`` — used to prove the write-side lock added per
+    reviewer feedback holds up under REAL cross-process concurrency, not just
+    same-process sequential calls (``atomic.acquire_dir_lock``'s own docs note
+    same-process multi-THREAD acquisition of one path is explicitly unsupported —
+    it mis-detects as re-entrant — so a meaningful concurrency test needs real
+    processes)."""
+    import os
+    from pathlib import Path
+
+    os.environ["HANDOFF_HOME"] = home_str
+    from handoff_fanout import handoff_precheck as _hp
+
+    _hp.write_task_context(task, project, Path(workspace_str))
+
+
 # ─── Candidate 1: per-task context cache — library level ────────────────────
 
 
@@ -112,33 +131,249 @@ def test_load_task_context_stale_workspace_returns_none(handoff_home, tmp_path):
 
 
 def test_load_task_context_corrupt_json_returns_none(handoff_home):
-    path = handoff_precheck._task_context_path(TASK)
+    path = handoff_precheck._task_context_path(PROJECT, TASK)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{not valid json")
     assert handoff_precheck.load_task_context(TASK) is None
 
 
 def test_load_task_context_bad_project_slug_returns_none(handoff_home, workspace):
-    # a corrupt/tampered cache carrying a non-slug project must never resolve —
-    # mirrors the codex R1 P0 "no path-traversal via project" invariant.
-    path = handoff_precheck._task_context_path(TASK)
+    # a corrupt/tampered cache whose OWN "project" field doesn't match the directory
+    # it was found under (or isn't a valid slug) must never resolve — the payload is
+    # never trusted over the directory it lives in.
+    path = handoff_precheck._task_context_path(PROJECT, TASK)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"project": "../escape", "workspace": str(workspace)}))
     assert handoff_precheck.load_task_context(TASK) is None
 
 
-def test_write_task_context_never_creates_top_level_project_dir(handoff_home, workspace):
-    """The cache is a single FLAT file directly under $HANDOFF_HOME, not a new
-    top-level directory — so it never shows up as a bogus "project" in the
-    existing home.iterdir()-based project-enumeration loops (worktree list /
-    reclaim / watchdog / gc-singlepane / dump / prune)."""
+def test_write_task_context_stores_under_own_project_dir(handoff_home, workspace):
+    """v2 (post external-review collision fix): the cache lives at
+    home/<project>/context/<task>.json — a REAL per-project subdirectory (the same
+    convention as precheck_dir/locks_dir), never a project-agnostic top-level file/dir.
+    A project directory legitimately existing here is expected (it's the task's OWN
+    project), not the "bogus fake project" pollution concern the v1 flat-file design
+    was built to dodge."""
     handoff_precheck.write_task_context(TASK, PROJECT, workspace)
-    # write_task_context touches NOTHING but the flat cache file — no project
-    # directory gets created as a side effect of caching context.
-    top_level_dirs = [p.name for p in handoff_home.iterdir() if p.is_dir()]
-    assert top_level_dirs == []
-    top_level_files = [p.name for p in handoff_home.iterdir() if p.is_file()]
-    assert top_level_files == [f".task-context.{TASK}.json"]
+    expected = handoff_home / PROJECT / "context" / f"{TASK}.json"
+    assert expected.exists()
+    assert handoff_precheck.context_dir(PROJECT) == handoff_home / PROJECT / "context"
+
+
+# ─── Reviewer follow-up: write-side locking ──────────────────────────────────
+
+
+def test_write_task_context_acquires_per_task_lock(handoff_home, workspace, monkeypatch):
+    """Proves the write path is actually WIRED to the lock (not decorative): spy on
+    ``atomic.acquire_dir_lock`` and assert ``write_task_context`` calls it with the
+    expected per-(project, task) lock path BEFORE writing the cache file."""
+    calls: list = []
+    real_acquire = atomic.acquire_dir_lock
+
+    def spy(lock_path, **kwargs):
+        calls.append(lock_path)
+        return real_acquire(lock_path, **kwargs)
+
+    monkeypatch.setattr(handoff_precheck.atomic, "acquire_dir_lock", spy)
+    handoff_precheck.write_task_context(TASK, PROJECT, workspace)
+    expected_lock = handoff_precheck.locks_dir(PROJECT) / f"{TASK}.context.lock"
+    assert calls == [expected_lock]
+    assert handoff_precheck.load_task_context(TASK) == (PROJECT, workspace)
+
+
+def test_write_task_context_concurrent_processes_no_corruption(handoff_home, tmp_path):
+    """Real cross-PROCESS concurrency (not same-process threads — acquire_dir_lock's
+    own docs say a second thread on one path mis-detects as re-entrant, so a
+    meaningful test needs actual OS processes): two separate processes race
+    ``write_task_context`` for the IDENTICAL (project, task) with DIFFERENT
+    workspaces. Both must exit cleanly (no lock-acquisition exception under this
+    light two-way contention) and the file left behind must be a complete, valid,
+    non-corrupted record of exactly ONE of the two writes — never a torn hybrid."""
+    ws_x = tmp_path / "ws-x"
+    ws_x.mkdir()
+    ws_y = tmp_path / "ws-y"
+    ws_y.mkdir()
+    ctx = multiprocessing.get_context("spawn")
+    procs = [
+        ctx.Process(
+            target=_write_context_worker, args=(str(handoff_home), TASK, PROJECT, str(ws_x))
+        ),
+        ctx.Process(
+            target=_write_context_worker, args=(str(handoff_home), TASK, PROJECT, str(ws_y))
+        ),
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+
+    result = handoff_precheck._load_one_task_context(PROJECT, TASK)
+    assert result is not None
+    assert result in {(PROJECT, ws_x), (PROJECT, ws_y)}
+    # the raw file itself must be a single well-formed JSON object (never two writes
+    # interleaved into a corrupted blob).
+    raw = handoff_precheck._task_context_path(PROJECT, TASK).read_text(encoding="utf-8")
+    parsed = json.loads(raw)
+    assert parsed["project"] == PROJECT
+    assert parsed["workspace"] in {str(ws_x), str(ws_y)}
+
+
+# ─── Reviewer follow-up: TTL / staleness ─────────────────────────────────────
+
+
+def test_load_task_context_within_ttl_is_used(handoff_home, workspace):
+    handoff_precheck.write_task_context(TASK, PROJECT, workspace)
+    assert handoff_precheck.load_task_context(TASK) == (PROJECT, workspace)
+
+
+def test_load_task_context_expired_past_ttl_returns_none(handoff_home, workspace, capsys):
+    path = handoff_precheck._task_context_path(PROJECT, TASK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stale_ts = (
+        datetime.now(UTC) - timedelta(seconds=handoff_precheck.TASK_CONTEXT_TTL_SECONDS + 60)
+    ).isoformat(timespec="seconds")
+    path.write_text(
+        json.dumps(
+            {
+                "task": TASK,
+                "project": PROJECT,
+                "workspace": str(workspace),
+                "written_at": stale_ts,
+            }
+        )
+    )
+    assert handoff_precheck.load_task_context(TASK) is None
+    assert "task-context-expired" in capsys.readouterr().err
+
+
+def test_load_task_context_just_under_ttl_is_used(handoff_home, workspace):
+    path = handoff_precheck._task_context_path(PROJECT, TASK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fresh_ts = (
+        datetime.now(UTC) - timedelta(seconds=handoff_precheck.TASK_CONTEXT_TTL_SECONDS - 60)
+    ).isoformat(timespec="seconds")
+    path.write_text(
+        json.dumps(
+            {
+                "task": TASK,
+                "project": PROJECT,
+                "workspace": str(workspace),
+                "written_at": fresh_ts,
+            }
+        )
+    )
+    assert handoff_precheck.load_task_context(TASK) == (PROJECT, workspace)
+
+
+def test_load_task_context_missing_written_at_returns_none(handoff_home, workspace):
+    # a cache written by a hypothetical future/older schema without the timestamp
+    # field must never be trusted indefinitely — no TTL field = can't prove freshness.
+    path = handoff_precheck._task_context_path(PROJECT, TASK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"task": TASK, "project": PROJECT, "workspace": str(workspace)}))
+    assert handoff_precheck.load_task_context(TASK) is None
+
+
+def test_cross_project_same_task_slug_does_not_clobber(handoff_home, tmp_path, capsys):
+    """Reviewer-flagged core fix: two DIFFERENT projects using the IDENTICAL task
+    slug must NOT silently overwrite each other's cache, and a later omitted-args
+    lookup must NEVER silently pick one over the other (that could route project A's
+    audit findings into project B's workspace)."""
+    ws_a = tmp_path / "ws-a"
+    ws_a.mkdir()
+    ws_b = tmp_path / "ws-b"
+    ws_b.mkdir()
+    shared_task = "q2-sec-audit"
+
+    handoff_precheck.write_task_context(shared_task, "project-a", ws_a)
+    handoff_precheck.write_task_context(shared_task, "project-b", ws_b)
+
+    # Both per-project files independently survive — neither clobbered the other.
+    assert handoff_precheck._load_one_task_context("project-a", shared_task) == (
+        "project-a",
+        ws_a,
+    )
+    assert handoff_precheck._load_one_task_context("project-b", shared_task) == (
+        "project-b",
+        ws_b,
+    )
+
+    # The project-agnostic lookup (what audit-run/-disposition/-close actually call)
+    # detects the ambiguity and refuses to guess — returns None, NOT either project.
+    assert handoff_precheck.load_task_context(shared_task) is None
+    err = capsys.readouterr().err
+    assert "task-context-collision" in err
+    assert "project-a" in err
+    assert "project-b" in err
+
+
+def test_cross_project_collision_falls_back_to_cwd_default_not_wrong_project(
+    handoff_home, tmp_path, monkeypatch
+):
+    """End-to-end proof for the reviewer's concrete attack scenario: with a genuine
+    slug collision in place, an audit-run call that omits --project/--workspace must
+    land on the SAFE cwd-default (never either colliding project) — never a silent
+    cross-project write."""
+    ws_a = tmp_path / "ws-a2"
+    ws_a.mkdir()
+    ws_b = tmp_path / "ws-b2"
+    ws_b.mkdir()
+    shared_task = "q2-sec-audit-2"
+    handoff_precheck.write_task_context(shared_task, "project-a2", ws_a)
+    handoff_precheck.write_task_context(shared_task, "project-b2", ws_b)
+
+    caller_cwd = tmp_path / "caller-cwd"
+    caller_cwd.mkdir()
+    monkeypatch.chdir(caller_cwd)
+    ffile = _findings_file(tmp_path, "0" * 40, fid="Fcollide")
+    rc = codex_audit.main_audit_run(
+        ["--task", shared_task, "--run-index", "1", "--findings-file", str(ffile)]
+    )
+    assert rc == 0
+    # landed on the cwd default (caller_cwd's own basename) — NOT project-a2/-b2.
+    assert codex_audit.findings_path(caller_cwd.name, shared_task, 1).exists()
+    assert not codex_audit.findings_path("project-a2", shared_task, 1).exists()
+    assert not codex_audit.findings_path("project-b2", shared_task, 1).exists()
+
+
+def test_prune_removes_terminal_task_context_cache(handoff_home, workspace):
+    """Cleanup mechanism (external-review ask #2): once a task is terminal (has a
+    queue/<task>.done marker), `handoff prune --execute` removes its dead
+    context/<task>.json cache — the same terminal-task detection prune already uses
+    for heartbeat/529/uri/worker_reported sidecars, no new staleness heuristic."""
+    from handoff_fanout import prune
+
+    handoff_precheck.write_task_context(TASK, PROJECT, workspace)
+    context_file = handoff_home / PROJECT / "context" / f"{TASK}.json"
+    assert context_file.exists()
+
+    queue_dir = handoff_home / PROJECT / "queue"
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    (queue_dir / f"{TASK}.done").write_text("{}")
+
+    records = prune.find_prunable(handoff_home)
+    assert any(context_file in rec["files"] for rec in records)
+
+    rc = prune.main(["--execute"])
+    assert rc == 0
+    assert not context_file.exists()
+
+
+def test_prune_leaves_active_task_context_cache_alone(handoff_home, workspace):
+    """A NON-terminal task's context cache must survive prune (no .done marker yet —
+    the chain may still be mid-flight and need the cache)."""
+    from handoff_fanout import prune
+
+    handoff_precheck.write_task_context(TASK, PROJECT, workspace)
+    context_file = handoff_home / PROJECT / "context" / f"{TASK}.json"
+    queue_dir = handoff_home / PROJECT / "queue"
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    (queue_dir / f"{TASK}.md").write_text("# active task, no .done yet\n")
+
+    rc = prune.main(["--execute"])
+    assert rc == 0
+    assert context_file.exists()
 
 
 # ─── Candidate 1: precheck writes + reads its own cache ─────────────────────
@@ -181,6 +416,27 @@ def test_precheck_no_context_and_no_args_falls_back_to_cwd_default(handoff_home,
 
 
 def test_precheck_explicit_args_override_context(handoff_home, workspace, tmp_path):
+    # a STALE cache already exists for the SAME project (e.g. left over from an
+    # earlier, now-wrong workspace) — explicit --project/--workspace must win
+    # outright (never even consult it) AND refresh it to the new correct pair.
+    stale_ws = tmp_path / "stale-ws"
+    stale_ws.mkdir()
+    handoff_precheck.write_task_context(TASK, PROJECT, stale_ws)
+    rc = handoff_precheck.main(
+        ["--task", TASK, "--project", PROJECT, "--workspace", str(workspace)]
+    )
+    assert rc == 0
+    assert handoff_precheck._load_one_task_context(PROJECT, TASK) == (PROJECT, workspace)
+    assert handoff_precheck.load_task_context(TASK) == (PROJECT, workspace)
+
+
+def test_precheck_explicit_args_never_derailed_by_other_projects_cache(
+    handoff_home, workspace, tmp_path
+):
+    # A DIFFERENT project's cache for the SAME task slug exists (the cross-project
+    # collision scenario) — explicit --project/--workspace must be completely
+    # unaffected: precheck with explicit args never calls the ambiguous scanner at
+    # all, so a colliding sibling project's cache cannot derail it.
     other_ws = tmp_path / "other-ws"
     other_ws.mkdir()
     handoff_precheck.write_task_context(TASK, "wrong-project", other_ws)
@@ -188,8 +444,7 @@ def test_precheck_explicit_args_override_context(handoff_home, workspace, tmp_pa
         ["--task", TASK, "--project", PROJECT, "--workspace", str(workspace)]
     )
     assert rc == 0
-    # explicit args win AND refresh the cache to the correct pair.
-    assert handoff_precheck.load_task_context(TASK) == (PROJECT, workspace)
+    assert handoff_precheck._load_one_task_context(PROJECT, TASK) == (PROJECT, workspace)
 
 
 # ─── Candidate 1: audit-run / audit-disposition consult the cache ───────────
