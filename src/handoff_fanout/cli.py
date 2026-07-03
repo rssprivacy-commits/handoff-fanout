@@ -71,7 +71,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub.add_parser(
         "audit-disposition",
-        help="Validate + persist one disposition for an original codex finding",
+        help="Validate + persist one disposition for an original codex finding (or a "
+        "batch of them via --dispositions-file <json array>; see `handoff "
+        "audit-disposition --help`)",
     )
     sub.add_parser(
         "audit-close",

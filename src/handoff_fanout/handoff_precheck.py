@@ -192,6 +192,193 @@ def precheck_dir(project: str) -> Path:
     return _config.home_dir() / project / "precheck"
 
 
+# ─── F5 candidate 1: per-task context cache ─────────────────────────────────
+# The audit collection chain (``precheck`` → ``audit-run`` → ``audit-disposition`` →
+# ``audit-close``) forces every command to repeat the same ``--task``/``--project``/
+# ``--workspace`` triple. ``precheck`` (the chain's first command) writes a small
+# cache of its resolved (project, workspace) pair here, keyed by task id; the later
+# commands consult it ONLY when the caller omits BOTH ``--project`` and ``--workspace``
+# (an explicit value on either flag always wins — unchanged, existing behaviour).
+#
+# v2 (post external-review fix — a flat ``$HANDOFF_HOME``-level file keyed by task id
+# ALONE was rejected: two DIFFERENT projects racing the same task slug — a realistic
+# name collision, e.g. both picking "q2-sec-audit" — would silently clobber each
+# other's cache, and a later omitted-args call could then write audit findings into
+# the WRONG project's workspace. That is exactly the "silent cross-project write"
+# this engine's own design principles forbid elsewhere (config.py's "never guess a
+# mode" — the isolation-mode accessor returns ``None`` rather than pick one).
+#
+# Fixed by keying the cache per-PROJECT (``home/<project>/context/<task>.json`` —
+# the SAME per-project directory convention as ``precheck_dir``/``locks_dir``; two
+# projects physically cannot collide, each writes only its own file) and, on the
+# read side (which does not know ``project`` yet — that is the entire point), by
+# SCANNING every project's own cache for the task id and returning a match ONLY when
+# EXACTLY ONE project has one. Two (or more) projects racing the same task slug is
+# then a detected AMBIGUITY, not a silent pick: ``load_task_context`` returns
+# ``None`` and the caller falls through to the pre-existing cwd-default resolution
+# (always safe — that is what every call already did before this feature existed).
+#
+# v3 (post workflows deep-review, same round): two more gaps closed —
+#   * ``write_task_context`` now takes the SAME per-(project, task) directory lock
+#     ``append_disposition``/``append_dispositions_batch`` already use for their
+#     write-side critical section. ``atomic_replace`` alone guarantees the FILE is
+#     never torn/corrupted, but says nothing about which of two concurrent writers
+#     for the identical (project, task) "wins" — the lock makes that a serialized,
+#     one-at-a-time write instead of raw filesystem-timing luck. Reads stay
+#     lock-free (mirrors ``load_dispositions`` having none while its writers do) —
+#     ``atomic_replace`` already guarantees a reader never observes a torn file.
+#   * ``load_task_context`` now enforces ``TASK_CONTEXT_TTL_SECONDS`` against the
+#     recorded ``written_at``: a cache past its TTL is treated exactly like an
+#     absent one (``None`` → the caller's existing cwd-default fallback), with a
+#     loud WARN so a stale-cache miss is observable, not silent. Without this, a
+#     multi-day-old leftover (workspace never moved, so the existing
+#     workspace.exists() staleness check alone would NOT catch it) would still be
+#     trusted as current — the same "silently trust an old resolution" risk class
+#     as the cross-project collision, just via staleness instead of ambiguity.
+def context_dir(project: str) -> Path:
+    """Per-project directory for the --task context cache."""
+    return _config.home_dir() / project / "context"
+
+
+def _task_context_path(project: str, task: str) -> Path:
+    return context_dir(project) / f"{task}.json"
+
+
+# How long a cached (project, workspace) resolution is trusted before it's treated
+# as absent. 24h: generous enough to cover a single audit-collection session for one
+# task (precheck -> audit-run -> N re-audits -> audit-disposition x M ->
+# audit-close can span a full workday with breaks) while still bounding how long a
+# stale/leftover cache can silently keep steering omitted-args calls.
+TASK_CONTEXT_TTL_SECONDS = 24 * 60 * 60
+
+
+def write_task_context(task: str, project: str, workspace: Path) -> None:
+    """Best-effort cache write — NEVER raises (a cache-write failure must never fail
+    the real ``precheck`` invocation that resolved this project/workspace pair).
+
+    Locked per (project, task) — mirrors ``append_disposition`` /
+    ``append_dispositions_batch``'s write-side locking convention, so two racing
+    writers for the SAME (project, task) serialize instead of leaving "whose value
+    wins" to raw filesystem-write-timing.
+    """
+    lock_path = locks_dir(project) / f"{task}.context.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with atomic.acquire_dir_lock(lock_path, retries=5, wait_seconds=0.2):
+            atomic.atomic_replace(
+                _task_context_path(project, task),
+                json.dumps(
+                    {
+                        "task": task,
+                        "project": project,
+                        "workspace": str(workspace),
+                        "written_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                + "\n",
+            )
+    except (OSError, atomic.LockAcquisitionError):
+        pass
+
+
+# Top-level dirs under $HANDOFF_HOME that are never a project — mirrors the skip-set
+# every other project-enumeration loop in this codebase already uses (worktree.py's
+# ``_iter_projects`` / reclaim.py / prune.py's ``SPECIAL_DIRS``). Kept local (not
+# imported from those modules) to avoid a new cross-module dependency for one set
+# literal; grow it in lockstep if a sibling module's set ever grows.
+_NON_PROJECT_TOP_LEVEL_DIRS = frozenset({"locks", "_recovery", "_gc_quarantine"})
+
+
+def _candidate_projects(home: Path) -> list[str]:
+    if not home.exists():
+        return []
+    return sorted(
+        p.name for p in home.iterdir() if p.is_dir() and p.name not in _NON_PROJECT_TOP_LEVEL_DIRS
+    )
+
+
+def _load_one_task_context(project: str, task: str) -> tuple[str, Path] | None:
+    """Read + validate ``home/<project>/context/<task>.json``, or ``None`` on any
+    absent / corrupt / mismatched / expired / stale file. NEVER raises. Read-only —
+    deliberately NOT lock-guarded (mirrors ``load_dispositions`` having none while
+    its writer does): ``atomic_replace`` already guarantees a reader never observes
+    a torn/partial file, so there is nothing an extra read-side lock would add."""
+    try:
+        data = json.loads(_task_context_path(project, task).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    cached_project = data.get("project")
+    workspace_raw = data.get("workspace")
+    written_at_raw = data.get("written_at")
+    # The payload's own "project" field must agree with the directory it was found
+    # under — a defensive check against a hand-edited / copy-pasted file, never
+    # trusted on mismatch (never guess which of the two to believe).
+    if not isinstance(cached_project, str) or cached_project != project:
+        return None
+    if not TASK_ID_RE.match(cached_project):
+        return None
+    if not isinstance(workspace_raw, str) or not workspace_raw:
+        return None
+    if not isinstance(written_at_raw, str):
+        return None
+    try:
+        written_at = datetime.fromisoformat(written_at_raw)
+    except ValueError:
+        return None
+    if written_at.tzinfo is None:
+        written_at = written_at.replace(tzinfo=UTC)
+    age_seconds = (datetime.now(UTC) - written_at).total_seconds()
+    if age_seconds < 0 or age_seconds > TASK_CONTEXT_TTL_SECONDS:
+        sys.stderr.write(
+            f"WARN task-context-expired: {project}/{task} context cache is "
+            f"{age_seconds / 3600:.1f}h old (TTL {TASK_CONTEXT_TTL_SECONDS / 3600:.0f}h) "
+            "— ignoring; pass --project/--workspace explicitly or re-run precheck\n"
+        )
+        return None
+    workspace = Path(workspace_raw)
+    if not workspace.exists():
+        return None
+    return project, workspace
+
+
+def load_task_context(task: str) -> tuple[str, Path] | None:
+    """Look up the cached (project, workspace) pair for ``task`` WITHOUT already
+    knowing ``project`` — that's the whole point (see module comment above).
+
+    Scans every project's OWN ``context/<task>.json`` (never a shared/global file,
+    so two different projects' caches can never physically collide) and returns a
+    match ONLY when EXACTLY ONE project has a live (non-expired) one. Zero matches
+    → ``None`` (no cache — the pre-existing behaviour). TWO OR MORE matches → also
+    ``None`` (+ a loud WARN naming the colliding projects): that means two
+    independent chains raced the same task slug in different projects, a genuine
+    ambiguity this function REFUSES to guess through (the fix for the reviewed
+    collision: silently picking either would risk writing one project's audit
+    findings into the other's workspace). Either way the caller falls straight
+    through to its own pre-existing cwd-default resolution, which is always safe.
+    """
+    home = _config.home_dir()
+    matches = [
+        (project, result)
+        for project in _candidate_projects(home)
+        if (result := _load_one_task_context(project, task)) is not None
+    ]
+    if len(matches) > 1:
+        colliding = ", ".join(p for p, _ in matches)
+        sys.stderr.write(
+            f"WARN task-context-collision: task {task!r} has a live context cache in "
+            f"{len(matches)} DIFFERENT projects ({colliding}) — refusing to guess which "
+            "one; pass --project/--workspace explicitly\n"
+        )
+        return None
+    if len(matches) != 1:
+        return None
+    return matches[0][1]
+
+
 # ─── §7.8 session fingerprint ───────────────────────────────────────────────
 
 
@@ -456,9 +643,7 @@ def _validate_lesson_disposition(value: object) -> dict:
     the canonical keys (``disposition`` + optional ``reason``; extra keys dropped).
     """
     if not isinstance(value, dict):
-        raise ValueError(
-            f"lesson_disposition must be a dict; got {type(value).__name__}"
-        )
+        raise ValueError(f"lesson_disposition must be a dict; got {type(value).__name__}")
     disposition = value.get("disposition")
     if disposition not in LESSON_DISPOSITIONS:
         raise ValueError(
@@ -500,9 +685,7 @@ def _validate_closeout(value: object) -> dict:
     normalized to exactly ``{key: {"status": ..., "reason"?: ...}}`` (canonical keys only).
     """
     if not isinstance(value, dict):
-        raise ValueError(
-            f"closeout_obligations must be a dict; got {type(value).__name__}"
-        )
+        raise ValueError(f"closeout_obligations must be a dict; got {type(value).__name__}")
     out: dict = {}
     for key, entry in value.items():
         if key not in CLOSEOUT_KEYS:
@@ -551,22 +734,16 @@ def _validate_closure_attestation(value: object) -> list[dict]:
     exactly the canonical keys per ``kind`` (extra keys dropped, same as the other validators).
     """
     if not isinstance(value, list):
-        raise ValueError(
-            f"closure_attestation must be a list of dicts; got {type(value).__name__}"
-        )
+        raise ValueError(f"closure_attestation must be a list of dicts; got {type(value).__name__}")
     if not value:
         raise ValueError("closure_attestation must be a non-empty list (omit it entirely if N/A)")
     out: list[dict] = []
     for i, entry in enumerate(value):
         if not isinstance(entry, dict):
-            raise ValueError(
-                f"closure_attestation[{i}] must be a dict; got {type(entry).__name__}"
-            )
+            raise ValueError(f"closure_attestation[{i}] must be a dict; got {type(entry).__name__}")
         deliverable = entry.get("deliverable")
         if not isinstance(deliverable, str) or not deliverable.strip():
-            raise ValueError(
-                f"closure_attestation[{i}].deliverable must be a non-empty str"
-            )
+            raise ValueError(f"closure_attestation[{i}].deliverable must be a non-empty str")
         kind = entry.get("kind")
         if kind not in CLOSURE_KINDS:
             raise ValueError(
@@ -947,8 +1124,19 @@ def _build_parser() -> argparse.ArgumentParser:
         description=("v5.4 retro-evidence precheck: emit retro.evidence.json for the dump gate."),
     )
     ap.add_argument("--task", required=True, help="kebab-case task ID")
-    ap.add_argument("--project", default=None, help="project slug; defaults to basename(workspace)")
-    ap.add_argument("--workspace", default=None, help="abs path to project root; defaults to cwd")
+    ap.add_argument(
+        "--project",
+        default=None,
+        help="project slug; defaults to basename(workspace). If BOTH --project and "
+        "--workspace are omitted, a context cache from a prior `precheck` call for the "
+        "SAME --task is tried first (F5 candidate 1); falls back to basename(workspace) "
+        "when no cache exists.",
+    )
+    ap.add_argument(
+        "--workspace",
+        default=None,
+        help="abs path to project root; defaults to cwd (or the cached context — see --project)",
+    )
     ap.add_argument(
         "--mode",
         default=MODE_NORMAL,
@@ -1049,14 +1237,34 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"ERR-FATAL invalid-task-id: {args.task!r}\n")
         return 1
 
-    workspace = Path(args.workspace).resolve() if args.workspace else Path.cwd().resolve()
-    if not workspace.exists():
-        sys.stderr.write(f"ERR-FATAL workspace-missing: {workspace}\n")
-        return 1
-    project = args.project or workspace.name
-    if not TASK_ID_RE.match(project):
-        sys.stderr.write(f"ERR-FATAL invalid-project-slug: {project!r}\n")
-        return 1
+    # F5 candidate 1: when the caller gives NEITHER --project nor --workspace, try the
+    # per-task context cache a PRIOR precheck call for this SAME --task may have written
+    # (see write_task_context below). An explicit value on EITHER flag always wins — this
+    # branch never runs then, so that path is byte-identical to before this feature. When
+    # no cache exists (or it's stale — the cached workspace vanished), fall straight
+    # through to the existing cwd-default resolution: no new error, no new silent guess,
+    # just the same default this command has always had.
+    cached = (
+        load_task_context(args.task) if args.project is None and args.workspace is None else None
+    )
+    if cached is not None:
+        project, workspace = cached
+    else:
+        workspace = Path(args.workspace).resolve() if args.workspace else Path.cwd().resolve()
+        if not workspace.exists():
+            sys.stderr.write(f"ERR-FATAL workspace-missing: {workspace}\n")
+            return 1
+        project = args.project or workspace.name
+        if not TASK_ID_RE.match(project):
+            sys.stderr.write(f"ERR-FATAL invalid-project-slug: {project!r}\n")
+            return 1
+
+    # Cache the resolved pair for this --task so a later audit-run / audit-disposition /
+    # audit-close invocation (possibly from a different cwd) can omit --project/
+    # --workspace. Refreshed on EVERY precheck call (including one that hit the cached
+    # branch above) so the cache tracks whatever was most recently resolved. Best-effort
+    # (never raises) — a cache-write hiccup must never fail the real precheck.
+    write_task_context(args.task, project, workspace)
 
     file_overrides = _load_phase_file(
         Path(args.phase_status_file) if args.phase_status_file else None
@@ -1075,9 +1283,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # retrieval-pull (L1): the file REPLACES the flags (file wins) — warn if both.
     backref_file = _load_backref_file(
-        Path(args.predecessor_lesson_backref_file)
-        if args.predecessor_lesson_backref_file
-        else None
+        Path(args.predecessor_lesson_backref_file) if args.predecessor_lesson_backref_file else None
     )
     if backref_file is not None:
         if args.predecessor_lesson_backref:

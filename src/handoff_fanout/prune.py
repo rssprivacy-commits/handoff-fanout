@@ -14,6 +14,13 @@ completion breadcrumb — never the ``.md`` / ``.done`` / ``.BLOCKED.md`` histor
 never an ``ack/`` file the watchdog / autoclose / gate / reclaim machinery reads
 (see ``ACK_SIDECAR_EXTS``), and never a non-terminal (active or unknown) task's
 files. Default is a dry-run; pass ``--execute`` to actually unlink.
+
+Also covers the F5 candidate 1 ``context/<task>.json`` cache (the per-task
+project/workspace resolution cache ``handoff precheck`` writes — see
+``handoff_precheck.write_task_context``): once a task is terminal that cache is
+pure dead weight too (nothing reads it after the chain that used it has closed),
+so it rides the SAME terminal-task detection this module already has — no new
+staleness/TTL heuristic needed.
 """
 
 from __future__ import annotations
@@ -43,6 +50,12 @@ SIDECAR_EXTS = ("heartbeat", "529-suspected", "uri")
 # a terminal task's copy is inert dead weight. Grow this list only after proving
 # the new ext has no live reader.
 ACK_SIDECAR_EXTS = ("worker_reported",)
+
+# F5 candidate 1: the per-task context cache lives under its own project-scoped
+# ``context/`` dir (sibling of ``queue``/``ack``/``precheck``), named ``<task>.json``
+# — not the ``queue/<task>.<ext>`` shape SIDECAR_EXTS covers, so it gets its own
+# constant + lookup rather than being folded into that tuple.
+CONTEXT_CACHE_DIRNAME = "context"
 
 # Top-level dirs under HANDOFF_HOME that are not projects.
 SPECIAL_DIRS = {"locks", "_recovery"}
@@ -78,6 +91,7 @@ def find_prunable(root: Path, project: str | None = None) -> list[dict]:
     out: list[dict] = []
     for proj_name, queue_dir in _iter_queue_dirs(root, project):
         ack_dir = queue_dir.parent / "ack"
+        context_dir = queue_dir.parent / CONTEXT_CACHE_DIRNAME
         for task_id in sorted(_terminal_task_ids(queue_dir)):
             files = [
                 queue_dir / f"{task_id}.{ext}"
@@ -89,6 +103,9 @@ def find_prunable(root: Path, project: str | None = None) -> list[dict]:
                 for ext in ACK_SIDECAR_EXTS
                 if (ack_dir / f"{task_id}.{ext}").exists()
             ]
+            context_file = context_dir / f"{task_id}.json"
+            if context_file.exists():
+                files.append(context_file)
             if files:
                 out.append({"project": proj_name, "task": task_id, "files": files})
     return out
@@ -98,8 +115,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="handoff prune",
         description=(
-            "Remove leftover queue (heartbeat/529/uri) + ack (worker_reported) "
-            "sidecars for terminal tasks."
+            "Remove leftover queue (heartbeat/529/uri) + ack (worker_reported) + "
+            "context (F5 candidate 1 --task cache) sidecars for terminal tasks."
         ),
     )
     ap.add_argument("--project", default=None, help="Limit to one project (default: all).")
