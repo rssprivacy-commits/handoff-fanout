@@ -101,6 +101,11 @@ def main(argv: list[str] | None = None) -> int:
         "worktree",
         help="Inspect / reclaim per-session git worktrees (see `handoff worktree --help`)",
     )
+    sub.add_parser(
+        "ledger",
+        help="HF-v2 Phase 1a event ledger — additive shadow observer (verify/tail/append/probe; "
+        "see `handoff ledger --help`). Gated by config.json ledger_shadow_projects, DEFAULT-OFF.",
+    )
     # --- slice S5a: minimal observable + rescuable status board (status_board.py) ---
     # Additive only: these delegate to the lazily-imported ``status_board`` module so the
     # live engine paths above (dump / worktree / audit-close / …) NEVER import supervisor
@@ -202,6 +207,10 @@ def main(argv: list[str] | None = None) -> int:
         from handoff_fanout import worktree
 
         return worktree.main(rest)
+    if args.subcommand == "ledger":
+        from handoff_fanout import ledger
+
+        return ledger.main(rest)
 
     parser.print_help(sys.stderr)
     return 2

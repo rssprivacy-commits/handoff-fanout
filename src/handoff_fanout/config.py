@@ -291,6 +291,17 @@ class Config:
     canonical_remote: str | None = None
     reclaim_probe_idle_sec: float = 600.0
     reclaim_probe_disabled: bool = False
+    # ── HF-v2 Phase 1a event ledger (C0 shadow observer, DEFAULT-OFF) ────────────
+    # ``ledger_shadow_projects`` gates the additive ``ledger/events.jsonl`` double-write
+    # (design ``audits/hf-v2-evolution-design.md`` v3.3 §3.1/§6): mirrors the existing
+    # ``*_projects`` slot precedent (``mandate_projects`` / ``singlepane_projects``).
+    # Fail-CLOSED by construction — this reuses ``_anchor_slug_list`` (absent key / typo'd
+    # bare string / non-list all parse to ``[]``), and an EMPTY list already means "no
+    # project opts in" for a shadow-only feature, so there is no separate
+    # ``*_configured`` flag to fail closed on: the safe default (nobody double-writes) and
+    # the parse-failure default (``[]``) are the SAME value. Worker delivers 1a with this
+    # empty (every project off); the coordinator flips it on post-review.
+    ledger_shadow_projects: list[str] = field(default_factory=list)
 
     def inject_blocks_for(self, project: str) -> list[str]:
         """Effective inject blocks for ``project`` = global + this project's blocks.
@@ -348,6 +359,17 @@ class Config:
         if project in self.worktree_projects:
             return "worktree"
         return None
+
+    def ledger_enabled_for(self, project: str) -> bool:
+        """HF-v2 Phase 1a shadow-ledger gate (design §3.1: "空/缺失/解析失败→全关").
+
+        A corrupt/unreadable config already forces ``ledger_shadow_projects`` to its
+        parse-failure default (``[]`` via ``_anchor_slug_list``, same fail-safe shape
+        as an absent key or a bare-string typo) — so this membership check alone is the
+        complete fail-closed contract; no separate ``config_trusted`` branch is needed
+        (unlike ``mandate_projects``, a shadow-only feature's safe default IS "off").
+        """
+        return project in self.ledger_shadow_projects
 
     def queue_dir(self, project: str) -> Path:
         return self.home / project / "queue"
@@ -503,6 +525,9 @@ def _from_dict(data: dict, home: Path) -> Config:
         # closure_attestation gate kill-switch — DEFAULT-ON (ship-live owner law), parsed with the
         # kill-switch-safe bool reader so a JSON string "false" genuinely disables it.
         closure_attestation_mandate=_parse_closure_mandate(data),
+        # HF-v2 Phase 1a shadow ledger — DEFAULT-OFF; reuses the same fail-open slug-list
+        # parser as the other opt-in ``*_projects`` lists (absent/typo/non-list → []).
+        ledger_shadow_projects=_anchor_slug_list(data, "ledger_shadow_projects"),
         **_parse_worktree(data),
         **_parse_reclaim(data),
     )

@@ -34,6 +34,7 @@ from pathlib import Path
 
 from handoff_fanout import atomic, retro_gate, templates
 from handoff_fanout import config as _config
+from handoff_fanout import ledger as _ledger
 from handoff_fanout import memory_baseline as _memory_baseline
 from handoff_fanout import spawn_nonce as _spawn_nonce
 from handoff_fanout import spawner_focus as _spawner_focus
@@ -45,6 +46,21 @@ from handoff_fanout.handoff_precheck import (
     resolve_session_id,
 )
 from handoff_fanout.spawn_lock import LockHeld, project_spawn_lock
+
+# ─── HF-v2 Phase 1a event ledger (additive shadow observer, C0 boundary) ────────
+#
+# ``docs/ledger-writer-census.md`` §1.1 is the authoritative kind table. ``_lref``
+# returns ``None`` (a total no-op through every facade in ``ledger``/``atomic``) unless
+# ``project`` is in ``config.json``'s ``ledger_shadow_projects`` — built HERE (explicit,
+# not stack introspection) so every call site stays a one-line addition.
+
+
+def _lref(cfg: _config.Config, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
+    if not cfg.ledger_enabled_for(project):
+        return None
+    if not _ledger.is_spool_ready_cached(cfg.home, project):
+        return None  # probe failed → fail-closed for the rest of this process (§3.1 R3)
+    return _ledger.LedgerWrite(home=cfg.home, project=project, task=task, kind=kind, writer="dump.py")
 
 # v5.4 old_ready schema (§7.6). Bumped together with retro_evidence schema.
 OLD_READY_SCHEMA_VERSION = EVIDENCE_SCHEMA_VERSION
@@ -208,15 +224,21 @@ def now_iso() -> str:
     return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
 
 
-def load_manifest(batch_dir: Path) -> dict | None:
-    """Read ``manifest.json``; mark the batch corrupted and return None on parse failure."""
+def load_manifest(batch_dir: Path, cfg: _config.Config | None = None) -> dict | None:
+    """Read ``manifest.json``; mark the batch corrupted and return None on parse failure.
+
+    ``cfg`` is optional (only ``dump.py``'s own ``trigger_fan_in_if_ready`` caller passes
+    its already-loaded one — ``watchdog.py``'s caller is out of 1a scope and never
+    supplies it, so the corrupt-marker ledger event there is simply skipped rather than
+    loading a fresh config on a cold path)."""
     manifest_path = batch_dir / "manifest.json"
     if not manifest_path.exists():
         return None
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
-        atomic.atomic_create(batch_dir / "_corrupted")
+        ledger = _lref(cfg, batch_dir.parent.parent.name, batch_dir.name, "batch.corrupted") if cfg else None
+        atomic.atomic_create(batch_dir / "_corrupted", ledger=ledger)
         return None
     if data.get("schema_version") != SCHEMA_VERSION:
         return None
@@ -575,7 +597,7 @@ def maybe_write_singlepane_sidecar(
     # through to legacy ``singlepane_projects`` membership → byte-identical; an explicit
     # ``multiwindow``/``worktree`` resolution → not singlepane → no sidecar (correct).
     if worktree_active or (not forced and cfg.resolve_isolation(project) != "singlepane"):
-        sidecar.unlink(missing_ok=True)
+        _ledger.ledger_unlink(sidecar, ledger=_lref(cfg, project, task, "queue.singlepane"))
         return
     try:
         sp_dir = cfg.home / project / "singlepane"
@@ -644,13 +666,15 @@ def maybe_write_singlepane_sidecar(
             # warmgap-B SHOULD: observable coordinator marker (watchdog/兜底/cleanup 语义).
             # Added only when true → non-coordinator sidecars stay byte-identical.
             sidecar_payload["is_coordinator"] = True
-        sidecar.write_text(
+        _ledger.ledger_write_text(
+            sidecar,
             # ← no indent= on purpose: single-line contract for the bash json_get reader
             json.dumps(sidecar_payload),
             encoding="utf-8",
+            ledger=_lref(cfg, project, task, "queue.singlepane"),
         )
     except OSError as e:
-        sidecar.unlink(missing_ok=True)
+        _ledger.ledger_unlink(sidecar, ledger=_lref(cfg, project, task, "queue.singlepane"))
         if is_coordinator:
             # MUST-2 fail-closed: a 中枢 window without its singlepane artifacts would fall
             # to the warm path = the exact fourth-red-top-gap accident. Abort the dump (the
@@ -727,7 +751,8 @@ def _reject_singlepane(
     try:
         ack_dir = cfg.ack_dir(project)
         ack_dir.mkdir(parents=True, exist_ok=True)
-        (ack_dir / f"{task}.singlepane_busy.txt").write_text(
+        _ledger.ledger_write_text(
+            ack_dir / f"{task}.singlepane_busy.txt",
             f"task_id: {task}\n"
             f"project: {project}\n"
             f"reason: {reason}\n"
@@ -738,6 +763,7 @@ def _reject_singlepane(
             "new worker can spawn here; the engine refuses to spawn concurrently to avoid "
             "clobbering the live worker's files.\n",
             encoding="utf-8",
+            ledger=_lref(cfg, project, task, "ack.singlepane_busy"),
         )
     except OSError:
         pass
@@ -785,6 +811,8 @@ def write_role_env(
     batch_id: str,
     workspace: Path,
     sub_task_id: str | None = None,
+    *,
+    ledger: _ledger.LedgerWrite | None = None,
 ) -> None:
     """Write the role-env file that sub-task / fan-in tabs source on every Bash call."""
     guard_dir = git_guard_dir()
@@ -796,7 +824,7 @@ def write_role_env(
     if sub_task_id:
         lines.append(f"export HANDOFF_SUB_TASK_ID={sub_task_id}")
     lines.append(f'export PATH="{guard_dir}:$PATH"')
-    atomic.write_with_fsync(env_path, "\n".join(lines) + "\n")
+    atomic.write_with_fsync(env_path, "\n".join(lines) + "\n", ledger=ledger)
 
 
 # ─── URI encoding ───────────────────────────────────────────────────────────
@@ -1217,22 +1245,27 @@ def write_active_dump(
     # launcher's `*.uri`/`*.md` globs (so an early WatchPaths wake on the temp is
     # a harmless no-op). NOT write_with_fsync (in-place O_TRUNC = durable but NOT
     # crash-atomic-replace). See docs/design-unlock-pivot-and-autoclose-removal §3.7.
-    atomic.atomic_replace(md_path, handoff_content)
+    atomic.atomic_replace(md_path, handoff_content, ledger=_lref(cfg, project, task, "queue.md"))
     print(f"[dump] wrote {md_path} ({len(handoff_content)} bytes)")
 
     if status == "done":
-        (queue_dir / f"{task}.done").touch()
-        (queue_dir / f"{task}.uri").unlink(missing_ok=True)
+        _ledger.ledger_touch(queue_dir / f"{task}.done", ledger=_lref(cfg, project, task, "queue.done"))
+        _ledger.ledger_unlink(
+            queue_dir / f"{task}.uri", ledger=_lref(cfg, project, task, "queue.uri")
+        )
         # Terminal state: stop the heartbeat from outliving the task. A leaked
         # heartbeat keeps ticking stale and watchdog mode 6 mis-flags the done
         # task as 529-suspected.
-        (queue_dir / f"{task}.heartbeat").unlink(missing_ok=True)
+        _ledger.ledger_unlink(
+            queue_dir / f"{task}.heartbeat", ledger=_lref(cfg, project, task, "queue.heartbeat")
+        )
         print(f"[dump] ✅ {project}/{task} marked done")
         return 0
 
     if status == "blocked":
         blocked_file = queue_dir / f"{task}.BLOCKED.md"
-        blocked_file.write_text(
+        _ledger.ledger_write_text(
+            blocked_file,
             templates.build_blocked_md(
                 project=project,
                 task=task,
@@ -1240,10 +1273,15 @@ def write_active_dump(
                 reason=osascript_subtitle or "",
             ),
             encoding="utf-8",
+            ledger=_lref(cfg, project, task, "queue.BLOCKED.md"),
         )
-        (queue_dir / f"{task}.uri").unlink(missing_ok=True)
+        _ledger.ledger_unlink(
+            queue_dir / f"{task}.uri", ledger=_lref(cfg, project, task, "queue.uri")
+        )
         # Terminal state — same heartbeat cleanup as the done path.
-        (queue_dir / f"{task}.heartbeat").unlink(missing_ok=True)
+        _ledger.ledger_unlink(
+            queue_dir / f"{task}.heartbeat", ledger=_lref(cfg, project, task, "queue.heartbeat")
+        )
         print(f"[dump] ⛔ BLOCKED written to {blocked_file}")
         _notify(osascript_subtitle or task, f"自动接续 / {project}", task, sound="Basso")
         return 0
@@ -1253,7 +1291,9 @@ def write_active_dump(
     # <task>.BLOCKED.md + returns 2; once the session publishes + re-dumps active, a
     # stale BLOCKED.md would make the launcher (auto-continue.sh: `[ -f
     # <task>.BLOCKED.md ] && continue`) skip this valid .uri → the relay STALLS.
-    (queue_dir / f"{task}.BLOCKED.md").unlink(missing_ok=True)
+    _ledger.ledger_unlink(
+        queue_dir / f"{task}.BLOCKED.md", ledger=_lref(cfg, project, task, "queue.BLOCKED.md")
+    )
 
     # active: prepare all sidecars FIRST, then publish the .uri trigger LAST.
     # CRITICAL ORDERING (codex+Gemini R2): the .uri sidecar is the launchd WatchPaths
@@ -1272,10 +1312,12 @@ def write_active_dump(
     try:
         ack_dir = cfg.ack_dir(project)
         ack_dir.mkdir(parents=True, exist_ok=True)
-        (ack_dir / f"{task}.queued").write_text(
+        _ledger.ledger_write_text(
+            ack_dir / f"{task}.queued",
             f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"workspace={workspace}\nstatus={status}\n",
             encoding="utf-8",
+            ledger=_lref(cfg, project, task, "ack.queued"),
         )
     except OSError as e:
         print(f"[dump] (non-fatal) could not write queued ack: {e}")
@@ -1293,6 +1335,7 @@ def write_active_dump(
             ack_dir=cfg.ack_dir(project),
             home=cfg.home,
             commit_hash=old_head,
+            ledger=_lref(cfg, project, task, "ack.old_ready"),
         )
         if old_ready_path is None:
             # The gate passed with an evidence file, yet old_ready couldn't be
@@ -1325,6 +1368,7 @@ def write_active_dump(
                     indent=2,
                 )
                 + "\n",
+                ledger=_lref(cfg, project, task, "ack.worktree"),
             )
         except OSError as e:
             print(f"[dump] (non-fatal) could not write .worktree sidecar: {e}")
@@ -1394,6 +1438,7 @@ def write_active_dump(
         uri_path,
         f"WORKSPACE={workspace}\nURI={uri}\nROLE={'coord' if is_coordinator else 'worker'}\n"
         f"{_spawner_focus_line(anchor_decision, home=cfg.home, project=project, worker_task=task, isolation='worktree' if worktree_info else 'singlepane')}",
+        ledger=_lref(cfg, project, task, "queue.uri"),
     )
     print(f"[dump] wrote {uri_path}")
 
@@ -1411,6 +1456,7 @@ def _write_old_ready(
     ack_dir: Path,
     home: Path,
     commit_hash: str | None = None,
+    ledger: _ledger.LedgerWrite | None = None,
 ) -> Path | None:
     """Write ``ack/<task>.old_ready`` per spec §7.6.
 
@@ -1545,6 +1591,7 @@ def _write_old_ready(
     atomic.write_with_fsync(
         out,
         json.dumps(old_ready, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+        ledger=ledger,
     )
     print(f"[dump] wrote {out}")
     return out
@@ -1658,6 +1705,7 @@ def handle_open_batch(
     atomic.write_with_fsync(
         batch_dir / "manifest.json",
         json.dumps(manifest, ensure_ascii=False, indent=2),
+        ledger=_lref(cfg, project, batch_id, "batch.manifest"),
     )
     print(f"[open-batch] {batch_dir}/manifest.json written")
 
@@ -1688,7 +1736,14 @@ def handle_open_batch(
 
         assert_batch_alive(batch_dir, stage=f"pre-env[{sub_id}]")
         env_path = batch_dir / f"{sub_id}.env"
-        write_role_env(env_path, HANDOFF_ROLE_SUB_TASK, batch_id, workspace, sub_id)
+        write_role_env(
+            env_path,
+            HANDOFF_ROLE_SUB_TASK,
+            batch_id,
+            workspace,
+            sub_id,
+            ledger=_lref(cfg, project, sub_id, "batch.sub.env"),
+        )
 
         content = templates.build_sub_task_handoff_md(
             task=sub_id,
@@ -1709,7 +1764,9 @@ def handle_open_batch(
         # the spawned session reads queue/*.md, so an in-place O_TRUNC window
         # would expose a torn read. Same rationale as the single-task path
         # (write_active_dump §3.7).
-        atomic.atomic_replace(queue_dir / f"{sub_id}.md", content)
+        atomic.atomic_replace(
+            queue_dir / f"{sub_id}.md", content, ledger=_lref(cfg, project, sub_id, "queue.md")
+        )
 
         if idx > 0:
             print(f"[open-batch]   stagger sleep {STAGGER_SPAWN_SECONDS}s ...")
@@ -1739,6 +1796,7 @@ def handle_open_batch(
         atomic.atomic_replace(
             queue_dir / f"{sub_id}.uri",
             f"WORKSPACE={workspace}\nURI={uri}\nROLE=worker\n{_focus_line}",
+            ledger=_lref(cfg, project, sub_id, "queue.uri"),
         )
         print(f"[open-batch]   sub-task {sub_id} (#{idx + 1}/{len(sub_tasks)}) written")
 
@@ -1764,7 +1822,7 @@ def trigger_fan_in_if_ready(
     if cfg is None:
         cfg = _config.load()
     batch_dir = handoff_root() / project / "batches" / batch_id
-    manifest = load_manifest(batch_dir)
+    manifest = load_manifest(batch_dir, cfg=cfg)
     if not manifest:
         print(f"[trigger-fan-in] manifest missing/corrupt: {batch_dir}")
         return False
@@ -1804,9 +1862,11 @@ def trigger_fan_in_if_ready(
         # sentinel is cleared the moment a later attempt clears the gate (below). Best-effort, never
         # load-bearing (same fail-open contract as the telemetry logs).
         try:
-            (batch_dir / "_fanin_blocked").write_text(
+            _ledger.ledger_write_text(
+                batch_dir / "_fanin_blocked",
                 f"{now_iso()} anchor unresolved under enforce ({decision.miss_reason})\n",
                 encoding="utf-8",
+                ledger=_lref(cfg, project, batch_id, "batch.fanin_blocked"),
             )
         except OSError:
             pass
@@ -1820,9 +1880,13 @@ def trigger_fan_in_if_ready(
 
     # Past the gate (anchor resolved, or warn / dry_run / non-coordinator origin): clear any stale
     # refusal sentinel from an earlier blocked attempt so it never lingers (Step 4 codex #3).
-    (batch_dir / "_fanin_blocked").unlink(missing_ok=True)
+    _ledger.ledger_unlink(
+        batch_dir / "_fanin_blocked", ledger=_lref(cfg, project, batch_id, "batch.fanin_blocked")
+    )
 
-    if not atomic.atomic_create(batch_dir / "_fanin_triggered"):
+    if not atomic.atomic_create(
+        batch_dir / "_fanin_triggered", ledger=_lref(cfg, project, batch_id, "batch.fanin_triggered")
+    ):
         print("[trigger-fan-in] sibling already triggered, exiting")
         return False
 
@@ -1830,7 +1894,13 @@ def trigger_fan_in_if_ready(
     baseline = detect_baseline(workspace, cfg=cfg, project=project)
     # fan_in_task already read above (before the Step 4 anchor gate).
 
-    write_role_env(batch_dir / "fan-in.env", HANDOFF_ROLE_FAN_IN, batch_id, workspace)
+    write_role_env(
+        batch_dir / "fan-in.env",
+        HANDOFF_ROLE_FAN_IN,
+        batch_id,
+        workspace,
+        ledger=_lref(cfg, project, batch_id, "batch.fanin_env"),
+    )
     content = templates.build_fan_in_handoff_md(
         project=project,
         workspace=workspace,
@@ -1844,7 +1914,9 @@ def trigger_fan_in_if_ready(
     )
     # Launcher-visible fan-in description + trigger: atomic_replace, not
     # write_with_fsync (same torn-read rationale as the single-task path).
-    atomic.atomic_replace(queue_dir / f"{fan_in_task}.md", content)
+    atomic.atomic_replace(
+        queue_dir / f"{fan_in_task}.md", content, ledger=_lref(cfg, project, fan_in_task, "queue.md")
+    )
 
     maybe_write_singlepane_sidecar(
         cfg,
@@ -1865,6 +1937,7 @@ def trigger_fan_in_if_ready(
         queue_dir / f"{fan_in_task}.uri",
         f"WORKSPACE={workspace}\nURI={uri}\nROLE=worker\n"
         f"{_spawner_focus_line(decision, home=cfg.home, project=project, worker_task=fan_in_task, isolation='singlepane')}",
+        ledger=_lref(cfg, project, fan_in_task, "queue.uri"),
     )
     print(f"[trigger-fan-in] wrote queue/{fan_in_task}.{{md,uri}} + fan-in.env")
 
@@ -1896,6 +1969,7 @@ def handle_batch_done(
                 f"Reason: batch_dir vanished ({batch_dir})\n"
                 f"Time: {datetime.now()}\n"
             ),
+            ledger=_lref(cfg, project, args.task, "queue.BLOCKED.md"),
         )
         print(f"[batch-done] batch_dir missing, BLOCKED written to {blocked_file}")
         return 1
@@ -1904,11 +1978,15 @@ def handle_batch_done(
     atomic.write_with_fsync(
         summary_path,
         (f"sub_task_id: {sub_task_id}\ncompleted_at: {now_iso()}\nsummary: {args.next_brief}\n"),
+        ledger=_lref(cfg, project, sub_task_id, "batch.sub.done"),
     )
     print(f"[batch-done] {summary_path} written")
     # Terminal state: drop the sub-task heartbeat so the watchdog's mode-4/6
     # stale sweep doesn't mis-flag a completed sub-task.
-    (batch_dir / f"{sub_task_id}.heartbeat").unlink(missing_ok=True)
+    _ledger.ledger_unlink(
+        batch_dir / f"{sub_task_id}.heartbeat",
+        ledger=_lref(cfg, project, sub_task_id, "batch.sub.heartbeat"),
+    )
     trigger_fan_in_if_ready(project, workspace, args.batch_id, queue_dir, cfg=cfg,
                             self_task=getattr(args, "self_task", None),
                             decision=anchor_decision)
@@ -1935,6 +2013,7 @@ def handle_batch_blocked(
                 f"Reason: batch_dir vanished ({batch_dir})\n"
                 f"Original reason: {args.blocked_reason}\n"
             ),
+            ledger=_lref(cfg, project, args.task, "queue.BLOCKED.md"),
         )
         return 1
     sub_task_id = args.task.removesuffix("-blocked")
@@ -1946,10 +2025,14 @@ def handle_batch_blocked(
             f"blocked_at: {now_iso()}\n"
             f"reason: {args.blocked_reason or '(unspecified)'}\n"
         ),
+        ledger=_lref(cfg, project, sub_task_id, "batch.sub.blocked"),
     )
     print(f"[batch-blocked] {blocked_path} written")
     # Terminal state — same heartbeat cleanup as the batch-done path.
-    (batch_dir / f"{sub_task_id}.heartbeat").unlink(missing_ok=True)
+    _ledger.ledger_unlink(
+        batch_dir / f"{sub_task_id}.heartbeat",
+        ledger=_lref(cfg, project, sub_task_id, "batch.sub.heartbeat"),
+    )
     trigger_fan_in_if_ready(project, workspace, args.batch_id, queue_dir, cfg=cfg,
                             self_task=getattr(args, "self_task", None),
                             decision=anchor_decision)
@@ -2036,29 +2119,33 @@ def handle_cleanup_orphan(args) -> int:
         print("(dry-run / pass --apply to delete. --kill-spawned also pings the user.)")
         return 0
 
+    cfg = _config.load()
     cleaned = 0
     for o in orphans:
-        for p in [
-            o["spawned_path"],
-            o["submitted_path"],
-            o["queued_path"],
-            o["blocked_md_path"],
-            o["old_ready_path"],
-            o["heartbeat_path"],
+        for kind, p in [
+            ("ack.spawned", o["spawned_path"]),
+            ("ack.submitted", o["submitted_path"]),
+            ("ack.queued", o["queued_path"]),
+            ("queue.BLOCKED.md", o["blocked_md_path"]),
+            ("ack.old_ready", o["old_ready_path"]),
+            ("queue.heartbeat", o["heartbeat_path"]),
         ]:
             try:
-                p.unlink(missing_ok=True)
+                _ledger.ledger_unlink(p, ledger=_lref(cfg, o["project"], o["task"], kind))
             except OSError as e:
                 print(f"  ⚠️ unlink failed {p}: {e}")
         for ln in o["launched_paths"]:
             try:
-                ln.unlink(missing_ok=True)
+                _ledger.ledger_unlink(ln, ledger=_lref(cfg, o["project"], o["task"], "launched"))
             except OSError as e:
                 print(f"  ⚠️ unlink failed {ln}: {e}")
         cleaned += 1
         print(f"  🗑 cleaned: {o['project']}/{o['task']}")
     print(f"\n✅ cleanup complete: {cleaned} orphan(s)")
 
+    # NOTE: this snapshot is deliberately OUT of 1a ledger scope (census §1.2) — it is a
+    # cross-project global artifact (handoff_root()/_recovery/, not scoped under any
+    # single project), which doesn't fit the "one ledger per project" model.
     recovery_dir = handoff_root() / "_recovery"
     recovery_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -2111,12 +2198,15 @@ def _worktree_info_dict(result: _worktree.WorktreeResult, mode: str) -> dict:
     }
 
 
-def _write_worktree_block(queue_dir: Path, project: str, task: str, head: str, reason: str) -> None:
+def _write_worktree_block(
+    cfg: _config.Config, queue_dir: Path, project: str, task: str, head: str, reason: str
+) -> None:
     """Write a BLOCKED.md for an unsafe worktree state (unpublished HEAD / dirty
     collision) so the closing session sees why + how to unblock, and drop the .uri
     trigger so the launcher does not spawn a successor on stale/unsafe state."""
     blocked_file = queue_dir / f"{task}.BLOCKED.md"
-    blocked_file.write_text(
+    _ledger.ledger_write_text(
+        blocked_file,
         templates.build_blocked_md(
             project=project,
             task=task,
@@ -2124,8 +2214,11 @@ def _write_worktree_block(queue_dir: Path, project: str, task: str, head: str, r
             reason=f"worktree isolation gate: {reason}",
         ),
         encoding="utf-8",
+        ledger=_lref(cfg, project, task, "queue.BLOCKED.md"),
     )
-    (queue_dir / f"{task}.uri").unlink(missing_ok=True)
+    _ledger.ledger_unlink(
+        queue_dir / f"{task}.uri", ledger=_lref(cfg, project, task, "queue.uri")
+    )
     print(f"[dump] ⛔ worktree gate BLOCKED → {blocked_file}\n[dump]    {reason}")
     _notify(reason, f"worktree gate / {project}", task, sound="Basso")
 
@@ -2191,6 +2284,7 @@ def resolve_spawn_workspace(
         # launcher never spawns a successor on this contended state).
         head = _worktree.head_sha(source_workspace) or "(unknown)"
         _write_worktree_block(
+            cfg,
             queue_dir,
             project,
             args.task,
@@ -2202,7 +2296,7 @@ def resolve_spawn_workspace(
 
     if result.is_blocked:
         head = _worktree.head_sha(source_workspace) or "(unknown)"
-        _write_worktree_block(queue_dir, project, args.task, head, result.reason or "unsafe")
+        _write_worktree_block(cfg, queue_dir, project, args.task, head, result.reason or "unsafe")
         return source_workspace, _worktree_info_dict(result, mode), 2  # ERR-BLOCKED-ish
 
     if result.status == _worktree.ST_REPORT:

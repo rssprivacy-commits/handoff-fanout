@@ -1,0 +1,1077 @@
+"""HF-v2 Phase 1a event ledger — additive shadow observer tests.
+
+Covers the DoD test list (brief §1.7 / design §6):
+  * covered-kind parity (python-covered kinds -> OK on a synthetic round-trip)
+  * real mixed-ownership assertion (launcher/out-of-band kinds -> UNVERIFIABLE, never
+    OK/discrepancy)
+  * fault injection: ``ledger/`` read-only -> primary flow unaffected + spool grows +
+    verify reports DEGRADED, never a false OK
+  * readiness probe failure -> fail-closed (double-write disabled), never blocks the
+    primary write
+  * "append failure path never does the FIRST mkdir of ledger-state/" negative assertion
+  * spool overflow -> sticky marker -> verify never reports OK for a covered kind
+  * verify output always carries an epoch id
+  * torn tail line tolerance
+  * concurrent interleaved appends
+  * atomic.py / dump.py / spawn.py facades stay no-ops when ``ledger=None`` (existing
+    full suite regression is run separately; see known-test-failures.md conventions)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import threading
+from pathlib import Path
+
+import pytest
+
+from handoff_fanout import atomic, ledger
+
+
+def _ref(home: Path, project: str, task: str, kind: str, writer: str = "test") -> ledger.LedgerWrite:
+    return ledger.LedgerWrite(home=home, project=project, task=task, kind=kind, writer=writer)
+
+
+@pytest.fixture(autouse=True)
+def _clear_ready_cache():
+    """``is_spool_ready_cached`` memoizes per (home, project) — tests use fresh tmp_path
+    homes each time, but clear defensively so a probe-failure test never leaks a False
+    into a later test that reuses the same literal path (unlikely but cheap to guard)."""
+    ledger._READY_CACHE.clear()
+    yield
+    ledger._READY_CACHE.clear()
+
+
+# ─── append / replay parity ──────────────────────────────────────────────────────
+
+
+def test_append_replay_last_write_wins(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    ref = _ref(home, "demo", "t1", "queue.uri")
+    ledger.record(ref, home / "demo" / "queue" / "t1.uri", op=ledger.OP_UPDATE, content_hash="aaa")
+    ledger.record(ref, home / "demo" / "queue" / "t1.uri", op=ledger.OP_UPDATE, content_hash="bbb")
+    state, torn, corrupt = ledger.replay(home, "demo")
+    assert torn is False
+    assert corrupt == 0
+    entry = state["demo/queue/t1.uri"]
+    assert entry["content_hash"] == "bbb"
+    assert entry["exists"] is True
+
+
+def test_delete_tombstone_hash_when_readable(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    path = home / "demo" / "queue" / "t1.uri"
+    path.parent.mkdir(parents=True)
+    path.write_text("hello", encoding="utf-8")
+    ref = _ref(home, "demo", "t1", "queue.uri")
+    ledger.ledger_unlink(path, ledger=ref)
+    events = ledger.tail(home, "demo", 10)
+    assert events[-1]["op"] == "delete"
+    assert events[-1]["content_hash"] == ledger.content_hash16(b"hello")
+    assert not path.exists()
+
+
+def test_delete_noop_when_absent_emits_nothing(tmp_path: Path) -> None:
+    """Committed-event principle extended to deletes: an idempotent cleanup unlink
+    against an already-absent file is not a real deletion and must not be logged."""
+    home = tmp_path / "handoff"
+    path = home / "demo" / "queue" / "ghost.uri"
+    ref = _ref(home, "demo", "ghost", "queue.uri")
+    ledger.ledger_unlink(path, ledger=ref)  # missing_ok=True default, file never existed
+    assert ledger.tail(home, "demo", 10) == []
+
+
+def test_touch_and_write_text_facades(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    # Every real call site guarantees its parent dir exists before calling these facades
+    # (P1-4: they deliberately do NOT auto-mkdir) — mirror that here.
+    (home / "demo" / "queue").mkdir(parents=True)
+    done_path = home / "demo" / "queue" / "t1.done"
+    ledger.ledger_touch(done_path, ledger=_ref(home, "demo", "t1", "queue.done"))
+    assert done_path.exists()
+    blocked_path = home / "demo" / "queue" / "t1.BLOCKED.md"
+    ledger.ledger_write_text(
+        blocked_path, "# blocked", ledger=_ref(home, "demo", "t1", "queue.BLOCKED.md")
+    )
+    assert blocked_path.read_text() == "# blocked"
+    events = ledger.tail(home, "demo", 10)
+    ops = {(e["kind"], e["op"]) for e in events}
+    assert ("queue.done", "create") in ops
+    assert ("queue.BLOCKED.md", "update") in ops
+
+
+def test_ledger_none_is_total_noop(tmp_path: Path) -> None:
+    """Every facade must be a byte-identical no-op when ``ledger=None`` (feature off)."""
+    home = tmp_path / "handoff"
+    p1 = tmp_path / "a.uri"
+    atomic.atomic_replace(p1, "x", ledger=None)
+    p2 = tmp_path / "b.txt"
+    ledger.ledger_write_text(p2, "y", ledger=None)
+    ledger.ledger_touch(tmp_path / "c.done", ledger=None)
+    ledger.ledger_unlink(p1, ledger=None)
+    assert not (home / "demo").exists()  # no ledger dir was ever created
+
+
+# ─── P1-4: ledger=None must do ZERO extra IO / never change parent-dir semantics ──
+
+
+def test_ledger_unlink_ledger_none_skips_the_pre_unlink_read(tmp_path: Path, monkeypatch) -> None:
+    """``ledger=None`` (feature off, or an explicitly-excluded kind like the
+    ``.handoff.code-workspace`` editor payload — census §1.2) must be a byte-identical
+    no-op vs. the raw ``path.unlink(missing_ok=...)`` it replaced: no pre-unlink content
+    read (that read exists ONLY to compute a tombstone hash nobody will consume when
+    ``ledger`` is ``None``)."""
+
+    def _boom(path):
+        raise AssertionError("pre-unlink snapshot must not run when ledger=None")
+
+    monkeypatch.setattr(ledger, "_pre_unlink_snapshot", _boom)
+    path = tmp_path / "t1.uri"
+    path.write_text("content", encoding="utf-8")
+    ledger.ledger_unlink(path, ledger=None)  # must not raise
+    assert not path.exists()
+
+
+def test_ledger_unlink_ledger_none_preserves_missing_ok_semantics(tmp_path: Path) -> None:
+    path = tmp_path / "ghost.uri"
+    ledger.ledger_unlink(path, ledger=None)  # missing_ok=True default: silent no-op
+    with pytest.raises(FileNotFoundError):
+        ledger.ledger_unlink(path, missing_ok=False, ledger=None)
+
+
+def test_ledger_touch_and_write_text_do_not_auto_mkdir_parent(tmp_path: Path) -> None:
+    """Every migrated call site already guarantees its parent dir exists (its own
+    explicit ``mkdir`` or an earlier write into the same dir) — the raw ``.touch()`` /
+    ``.write_text()`` these facades replaced never auto-created a missing parent, and the
+    facade must not silently start doing so (design: "mkdir 语义与原 call-site 逐点核对
+    （原来没有就不加）")."""
+    missing_parent = tmp_path / "does-not-exist"
+    with pytest.raises(FileNotFoundError):
+        ledger.ledger_touch(missing_parent / "t1.done", ledger=None)
+    with pytest.raises(FileNotFoundError):
+        ledger.ledger_write_text(missing_parent / "t1.BLOCKED.md", "x", ledger=None)
+
+
+# ─── covered-kind parity via the real atomic.py chokepoints ──────────────────────
+
+
+def test_covered_kind_parity_create_update_delete(tmp_path: Path) -> None:
+    # ack.queued (not queue.uri/queue.md — both are UNVERIFIABLE, see the mixed-ownership
+    # tests below and P1-A's fix2 reclassification; ack.queued has no launcher-side AND no
+    # python-uncovered writer, so it is a genuinely covered kind).
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    path = home / project / "ack" / f"{task}.queued"
+
+    atomic.atomic_replace(path, "v1", ledger=_ref(home, project, task, "ack.queued"))
+    atomic.atomic_replace(path, "v2", ledger=_ref(home, project, task, "ack.queued"))
+    report = ledger.verify(home, project, task)
+    assert report["kinds"]["ack.queued"]["state"] == ledger.STATE_OK
+    assert report["kinds"]["ack.queued"]["extra"] == []
+    assert report["kinds"]["ack.queued"]["missing"] == []
+
+    ledger.ledger_unlink(path, ledger=_ref(home, project, task, "ack.queued"))
+    report2 = ledger.verify(home, project, task)
+    assert report2["kinds"]["ack.queued"]["state"] == ledger.STATE_OK  # both sides agree: gone
+
+
+def test_atomic_create_only_records_the_winner(tmp_path: Path) -> None:
+    """A lost ``atomic_create`` race (returns False) must not fabricate a create event —
+    the loser didn't write anything, so recording one would be a false ``extra`` risk."""
+    home = tmp_path / "handoff"
+    path = home / "demo" / "ack" / "t1.worktree_marker"
+    ref = _ref(home, "demo", "t1", "ack.worktree")
+    assert atomic.atomic_create(path, ledger=ref) is True
+    assert atomic.atomic_create(path, ledger=ref) is False  # loses the race
+    events = ledger.tail(home, "demo", 10)
+    assert len(events) == 1
+    assert events[0]["op"] == "create"
+
+
+def test_content_mismatch_detected(tmp_path: Path) -> None:
+    """If the ledger's last-known hash disagrees with what's really on disk (e.g. a
+    non-facade write slipped in), verify must surface content_mismatch, never silently OK."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    path = home / project / "ack" / f"{task}.queued"
+    atomic.atomic_replace(path, "v1", ledger=_ref(home, project, task, "ack.queued"))
+    path.write_text("tampered-not-via-facade", encoding="utf-8")  # bypasses the ledger
+    report = ledger.verify(home, project, task)
+    assert report["kinds"]["ack.queued"]["state"] == ledger.STATE_DEGRADED
+    assert report["kinds"]["ack.queued"]["content_mismatch"] == [f"{project}/ack/{task}.queued"]
+
+
+# ─── real mixed-ownership assertion (AC-1's honest 1a expectation) ───────────────
+
+
+def test_mixed_ownership_kind_is_unverifiable_not_ok_or_extra(tmp_path: Path) -> None:
+    """queue.heartbeat is written out-of-band (an AI session's bare `touch`, per
+    templates.py) — dump.py only ever deletes it. A real file present on disk that the
+    ledger never created must be UNVERIFIABLE, NEVER "extra" (that would misreport an
+    out-of-band writer's legitimate activity as ledger corruption) and NEVER "OK" (design
+    AC-1: uncovered writers can never be silently vetted)."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    hb = home / project / "queue" / f"{task}.heartbeat"
+    hb.parent.mkdir(parents=True)
+    hb.write_text("", encoding="utf-8")  # the AI session's bare `touch`, out-of-band
+
+    report = ledger.verify(home, project, task)
+    kind_report = report["kinds"]["queue.heartbeat"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+
+
+def test_launcher_owned_kinds_are_unverifiable(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    for kind in ("ack.spawned", "ack.submitted"):
+        assert ledger.UNVERIFIABLE_KINDS[kind]
+    report = ledger.verify(home, project, task)
+    assert report["kinds"]["ack.spawned"]["state"] == ledger.STATE_UNVERIFIABLE
+    assert report["kinds"]["ack.submitted"]["state"] == ledger.STATE_UNVERIFIABLE
+
+
+def test_queue_uri_is_unverifiable_even_on_a_perfectly_clean_round_trip(tmp_path: Path) -> None:
+    """P1-3 fix: queue.uri is mixed-ownership (install/auto-continue.sh `mv`s it out to
+    launched/ on dispatch and back on retry — a fourth, out-of-band writer python cannot
+    see) — it must report UNVERIFIABLE even when the python-side ledger and the on-disk
+    file agree perfectly (a real dump/spawn E2E must never show it as OK; see DoD #2)."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    path = home / project / "queue" / f"{task}.uri"
+    ref = _ref(home, project, task, "queue.uri")
+    atomic.atomic_replace(path, "WORKSPACE=x\nURI=y\n", ledger=ref)
+    report = ledger.verify(home, project, task)
+    kind_report = report["kinds"]["queue.uri"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+    assert "queue.uri" in ledger.UNVERIFIABLE_KINDS
+    assert "queue.uri" not in ledger.COVERED_KINDS
+
+
+def test_uncensused_kind_defaults_unverifiable(tmp_path: Path) -> None:
+    """A kind neither in COVERED_KINDS nor UNVERIFIABLE_KINDS (a future writer nobody
+    census'd yet) must fail SAFE to UNVERIFIABLE, never silently OK."""
+    home = tmp_path / "handoff"
+    ref = _ref(home, "demo", "t1", "totally.unknown.kind")
+    ledger.record(ref, home / "demo" / "queue" / "t1.unknown", op=ledger.OP_CREATE, content_hash="x")
+    report = ledger.verify(home, "demo", "t1")
+    assert report["kinds"]["totally.unknown.kind"]["state"] == ledger.STATE_UNVERIFIABLE
+
+
+# ─── P1-A/B/C (fix2 re-audit): watchdog.py/worktree.py/gc_singlepane.py/templates.py ──
+# reach several kinds through call sites that never pass ledger= (or never thread cfg
+# through), or through raw bash/AI-session writes — each must reclassify UNVERIFIABLE,
+# never OK, even on a perfectly clean round-trip through the (only) instrumented writer.
+
+
+def test_queue_md_is_unverifiable_after_watchdog_reclassification(tmp_path: Path) -> None:
+    """P1-A: watchdog.py's degraded fan-in path (mode 3, watchdog.py:303) atomic_replace's
+    queue/<fan_in_task>.md directly with no ledger= kwarg — the census's original wide-scan
+    self-proof filtered by MODULE membership ("outside dump.py/spawn.py = 1b, doesn't
+    affect 1a scope") and missed that this call targets an already in-scope KIND."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    assert "queue.md" in ledger.UNVERIFIABLE_KINDS
+    assert "queue.md" not in ledger.COVERED_KINDS
+    path = home / project / "queue" / f"{task}.md"
+    atomic.atomic_replace(path, "v1", ledger=_ref(home, project, task, "queue.md"))
+    report = ledger.verify(home, project, task)
+    kind_report = report["kinds"]["queue.md"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+
+
+def test_queue_blocked_md_is_unverifiable_out_of_band_and_watchdog(tmp_path: Path) -> None:
+    """P1-B: templates.py:165/:176/:482 teaches the AI session to hand-write BLOCKED.md
+    (out-of-band, filename-level per census §1.2's out-of-band rule) — AND watchdog.py's
+    mode 5 orphan detector (watchdog.py:840) also write_with_fsync's it directly with no
+    ledger= kwarg. Either alone forces the whole kind UNVERIFIABLE; both hold here."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    assert "queue.BLOCKED.md" in ledger.UNVERIFIABLE_KINDS
+    assert "queue.BLOCKED.md" not in ledger.COVERED_KINDS
+    path = home / project / "queue" / f"{task}.BLOCKED.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ledger.ledger_write_text(path, "# blocked", ledger=_ref(home, project, task, "queue.BLOCKED.md"))
+    report = ledger.verify(home, project, task)
+    kind_report = report["kinds"]["queue.BLOCKED.md"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert len(kind_report["uncovered_writers"]) >= 2  # templates.py AND watchdog.py
+
+
+def test_ack_worktree_is_unverifiable_after_worktree_gc_reclassification(tmp_path: Path) -> None:
+    """P1-C: worktree.py's GC reclaim path (worktree.py:1387, :1410) bare
+    `.unlink(missing_ok=True)`'s the ack/<task>.worktree sidecar — never routed through
+    ledger_unlink(), an uncovered delete-writer for a kind whose create/update side IS
+    facade-instrumented (dump.py/spawn.py)."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    assert "ack.worktree" in ledger.UNVERIFIABLE_KINDS
+    assert "ack.worktree" not in ledger.COVERED_KINDS
+    path = home / project / "ack" / f"{task}.worktree"
+    atomic.atomic_replace(path, "v1", ledger=_ref(home, project, task, "ack.worktree"))
+    report = ledger.verify(home, project, task)
+    kind_report = report["kinds"]["ack.worktree"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+
+
+def test_queue_singlepane_is_unverifiable_after_gc_singlepane_reclassification(tmp_path: Path) -> None:
+    """P1-C: gc_singlepane.py's `_quarantine()` (gc_singlepane.py:211) `shutil.move`'s the
+    queue/<task>.singlepane sidecar into `_gc_quarantine/` (op=quarantine, the very op
+    ledger.py already reserves a constant for) — never routed through the facade."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    assert "queue.singlepane" in ledger.UNVERIFIABLE_KINDS
+    assert "queue.singlepane" not in ledger.COVERED_KINDS
+    path = home / project / "queue" / f"{task}.singlepane"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ledger.ledger_write_text(path, "v1", ledger=_ref(home, project, task, "queue.singlepane"))
+    report = ledger.verify(home, project, task)
+    kind_report = report["kinds"]["queue.singlepane"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+
+
+def test_batch_fanin_triggered_is_unverifiable_after_watchdog_reclassification(tmp_path: Path) -> None:
+    """P1-A: watchdog.py both bare-creates (mode 3, :219) and bare-deletes (mode 2, :180)
+    `_fanin_triggered` with no facade involved at all — even though the SAME kind IS
+    properly instrumented when created via dump.py's own trigger_fan_in_if_ready."""
+    home = tmp_path / "handoff"
+    project, batch_id = "demo", "b1"
+    assert "batch.fanin_triggered" in ledger.UNVERIFIABLE_KINDS
+    assert "batch.fanin_triggered" not in ledger.COVERED_KINDS
+    path = home / project / "batches" / batch_id / "_fanin_triggered"
+    atomic.atomic_create(path, ledger=_ref(home, project, batch_id, "batch.fanin_triggered"))
+    report = ledger.verify(home, project, batch_id)
+    kind_report = report["kinds"]["batch.fanin_triggered"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+
+
+def test_batch_corrupted_and_fanin_env_are_unverifiable_after_watchdog_reclassification() -> None:
+    """P1-A: watchdog.py's own manifest precheck (watchdog.py:143) never threads `cfg`
+    through `dump.load_manifest`, so a corrupt-marker write there is silently unrecorded
+    (dump.py's own docstring on load_manifest already documents this — the kind was still
+    marked covered, inconsistent with AC-1); watchdog.py's degraded fan-in path
+    (watchdog.py:278) similarly calls `dump.write_role_env(...)` with no ledger= kwarg."""
+    for kind in ("batch.corrupted", "batch.fanin_env"):
+        assert kind in ledger.UNVERIFIABLE_KINDS
+        assert kind not in ledger.COVERED_KINDS
+        assert ledger.UNVERIFIABLE_KINDS[kind]  # non-empty uncovered-writer note
+
+
+# ─── P1-alpha/beta (fix3): instruction-text writers + a non-dump python module the ──
+# census's original write-surface scan structurally could not see — grep only finds
+# python call sites, never (a) prose that TEACHES a session/operator a bare shell
+# command, nor (b) python modules outside dump.py/spawn.py that write an in-scope kind
+# directly. Both are real writers of already in-scope kinds; per AC-1 either forces the
+# whole kind UNVERIFIABLE, even on a perfectly clean facade round-trip.
+
+
+def test_queue_done_is_unverifiable_third_recurrence_of_the_same_defect_class(tmp_path: Path) -> None:
+    """P1-alpha: THREE independent uncovered writers for `queue.done` — (1) codex_audit.py
+    :2366-2377 succession_relay writes `done_path.write_text(...)` directly on every
+    coordinator handoff (a non-dump/spawn python module, not an out-of-band prose writer);
+    (2) templates.py:338 teaches the AI session a bare `touch .../{task}.done`; (3)
+    retro_gate.py:459 teaches the same on the blocked-retro give-up path. This is the
+    THIRD recurrence of "census's write-surface enumeration structurally blind to a
+    writer class" (fix2 was watchdog.py/worktree.py/gc_singlepane.py bare python
+    call-sites) — this time instruction-text writers AND a non-dump python module."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    assert "queue.done" in ledger.UNVERIFIABLE_KINDS
+    assert "queue.done" not in ledger.COVERED_KINDS
+    assert len(ledger.UNVERIFIABLE_KINDS["queue.done"]) >= 3
+    path = home / project / "queue" / f"{task}.done"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ledger.ledger_touch(path, ledger=_ref(home, project, task, "queue.done"))
+    report = ledger.verify(home, project, task)
+    kind_report = report["kinds"]["queue.done"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+
+
+def test_batch_sub_blocked_is_unverifiable_out_of_band_watchdog_recovery_instructions(
+    tmp_path: Path,
+) -> None:
+    """P1-beta: watchdog.py:251's mode-4 (529-suspected) recovery text teaches an
+    operator/AI session `touch {batch_dir}/{sub_id}.blocked` as the designed give-up path
+    that triggers degraded fan-in — an out-of-band writer of an in-scope kind, structurally
+    identical to templates.py's BLOCKED.md/heartbeat prose (fix1/fix2), just not caught
+    until this census re-scan."""
+    home = tmp_path / "handoff"
+    project, batch_id, sub_id = "demo", "b1", "s1"
+    assert "batch.sub.blocked" in ledger.UNVERIFIABLE_KINDS
+    assert "batch.sub.blocked" not in ledger.COVERED_KINDS
+    path = home / project / "batches" / batch_id / f"{sub_id}.blocked"
+    atomic.write_with_fsync(path, "v1", ledger=_ref(home, project, sub_id, "batch.sub.blocked"))
+    report = ledger.verify(home, project, sub_id)
+    kind_report = report["kinds"]["batch.sub.blocked"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+
+
+# ─── fault injection: ledger/ read-only ──────────────────────────────────────────
+
+
+def test_readonly_ledger_dir_falls_back_to_spool_without_blocking_write(
+    tmp_path: Path, capsys
+) -> None:
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    # Readiness probe pre-creates ledger-state/ FIRST (as it would at config-load time,
+    # before the project ever entered ledger_shadow_projects for real) — the append-
+    # failure path is forbidden from doing this itself (§3.1), so the fixture must.
+    assert ledger.ensure_spool_ready(home, project)[0] is True
+    ledger_dir = home / project / "ledger"
+    ledger_dir.mkdir(parents=True)
+    os.chmod(ledger_dir, stat.S_IRUSR | stat.S_IXUSR)  # read+exec only, no write
+
+    try:
+        path = home / project / "ack" / f"{task}.queued"
+        # The PRIMARY write must succeed regardless of the ledger being unwritable
+        # (fail-open is absolute — this is the whole point of a shadow observer).
+        atomic.atomic_replace(path, "v1", ledger=_ref(home, project, task, "ack.queued"))
+        assert path.read_text() == "v1"
+
+        spool_path = ledger._spool_path(home, project)
+        assert spool_path.exists(), "append failure must fall back to the structured spool"
+        spool_entries = spool_path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(spool_entries) >= 1
+        entry = json.loads(spool_entries[0])
+        assert entry["task"] == task
+
+        report = ledger.verify(home, project, task)
+        assert report["spool_entries"] >= 1
+        # DEGRADED, never a false OK, even though there happens to be no discrepancy yet
+        # (the ledger file itself never got the event) — spool activity alone must gate it.
+        assert report["kinds"]["ack.queued"]["state"] == ledger.STATE_DEGRADED
+
+        # P2-5: the append-failure path must WARN on stderr (AC-1's "spool+WARN" pair) —
+        # not swallow the failure entirely, and not print it to stdout (which a CLI
+        # consumer piping `handoff dump`'s stdout could misinterpret as protocol output).
+        captured = capsys.readouterr()
+        assert "append failed" in captured.err
+        assert captured.out == "" or "append failed" not in captured.out
+    finally:
+        os.chmod(ledger_dir, stat.S_IRWXU)  # restore so tmp_path cleanup can rmtree it
+
+
+# ─── readiness probe / fail-closed ────────────────────────────────────────────────
+
+
+def test_probe_is_pid_scoped_and_survives_a_stale_foreign_pid_probe_file(tmp_path: Path) -> None:
+    """P2-6 fix: the readiness probe must use a PID-scoped filename (not the old fixed
+    ``.probe``) so two processes racing the probe at the same moment never collide on the
+    same name — a leftover probe file from a DIFFERENT (e.g. crashed) process must not be
+    touched, and our own probe file must be cleaned up (no litter)."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    d = ledger.state_dir(home, project)
+    d.mkdir(parents=True)
+    stale = d / f".probe.{os.getpid() + 1}"  # simulates a different process's probe
+    stale.write_text("stale-from-another-process", encoding="utf-8")
+
+    ok, reason = ledger.ensure_spool_ready(home, project)
+    assert ok is True, reason
+    assert stale.read_text(encoding="utf-8") == "stale-from-another-process"  # untouched
+    leftover = [p for p in d.iterdir() if p.name.startswith(".probe") and p.name != stale.name]
+    assert leftover == []  # our own probe file was cleaned up, no litter
+
+
+def test_probe_failure_disables_double_write_fail_closed(tmp_path: Path, capsys) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    # Occupy the ledger-state/ path with a FILE so mkdir(parents=True) fails.
+    project_dir = home / project
+    project_dir.mkdir(parents=True)
+    (project_dir / "ledger-state").write_text("not a directory", encoding="utf-8")
+
+    ok, reason = ledger.ensure_spool_ready(home, project)
+    assert ok is False
+    assert "not writable" in reason or "ledger-state" in reason
+
+    assert ledger.is_spool_ready_cached(home, project) is False
+    captured = capsys.readouterr()
+    # P2-5: the readiness-probe WARN must go to stderr, not stdout (a CLI consumer piping
+    # `handoff dump`'s stdout could otherwise misinterpret it as protocol output).
+    assert "readiness probe failed" in captured.err
+    assert "readiness probe failed" not in captured.out
+    # cached call above already printed once; a second call must NOT re-print (memoized).
+    assert ledger.is_spool_ready_cached(home, project) is False
+    assert capsys.readouterr().err == ""  # no re-print on the memoized second call
+
+
+def test_probe_failure_never_blocks_the_primary_write(tmp_path: Path) -> None:
+    from handoff_fanout import config as _config
+    from handoff_fanout import dump
+
+    home = tmp_path / "handoff"
+    project = "demo"
+    project_dir = home / project
+    project_dir.mkdir(parents=True)
+    (project_dir / "ledger-state").write_text("occupied", encoding="utf-8")
+
+    cfg = _config.Config(home=home, ledger_shadow_projects=[project])
+    ref = dump._lref(cfg, project, "t1", "queue.uri")
+    assert ref is None  # fail-closed: probe failed, so the write-site gets no ledger ref
+
+    # And the primary write still works fine with ref=None.
+    path = home / project / "queue" / "t1.uri"
+    atomic.atomic_replace(path, "v1", ledger=ref)
+    assert path.read_text() == "v1"
+
+
+# ─── "append failure path never does the first mkdir" negative assertion ────────
+
+
+def test_spool_record_never_mkdirs_ledger_state_for_the_first_time(tmp_path: Path) -> None:
+    """§3.1: the append-failure path must NEVER create ``ledger-state/`` itself — only
+    :func:`ensure_spool_ready` (the readiness-probe path) is allowed to. If the state dir
+    was never pre-created, a failed append must be silently dropped, not conjure the dir."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    ledger_dir = home / project / "ledger"
+    ledger_dir.mkdir(parents=True)
+    os.chmod(ledger_dir, stat.S_IRUSR | stat.S_IXUSR)
+
+    try:
+        assert not ledger.state_dir(home, project).exists()
+        ref = _ref(home, project, "t1", "queue.uri")
+        # Directly exercise the low-level append (bypassing is_spool_ready_cached, which
+        # a real caller would have consulted first — this isolates the negative assertion
+        # to _spool_record itself).
+        ledger.record(
+            ref, home / project / "queue" / "t1.uri", op=ledger.OP_UPDATE, content_hash="x"
+        )
+        assert not ledger.state_dir(home, project).exists(), (
+            "the append-failure path mkdir'd ledger-state/ on its own — forbidden by design "
+            "§3.1 (the readiness probe owns first-creation, not the failure handler)"
+        )
+    finally:
+        os.chmod(ledger_dir, stat.S_IRWXU)
+
+
+# ─── spool overflow -> sticky marker ──────────────────────────────────────────────
+
+
+def test_spool_overflow_marks_sticky_and_verify_never_ok(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    ledger.ensure_spool_ready(home, project)
+    monkeypatch.setattr(ledger, "MAX_SPOOL_ENTRIES", 3)
+
+    for i in range(5):
+        ledger._spool_record(home, project, task=f"t{i}", relpath=f"queue/t{i}.uri", err="boom")
+
+    marker = ledger.overflow_marker_path(home, project)
+    assert marker.exists()
+    spool_lines = ledger._spool_path(home, project).read_text(encoding="utf-8").strip().splitlines()
+    assert len(spool_lines) == 3  # capped, never grew past MAX_SPOOL_ENTRIES
+
+    # Any covered kind under this project must never report OK while overflow is sticky —
+    # even a task with ZERO ledger/spool history of its own is tainted (design: verify
+    # "遇 marker 无法精确归因时相关 task/window 至少报 DEGRADED 不得 OK").
+    path = home / project / "ack" / "fresh-task.queued"
+    atomic.atomic_replace(path, "v1", ledger=_ref(home, project, "fresh-task", "ack.queued"))
+    report = ledger.verify(home, project, "fresh-task")
+    assert report["spool_overflow"] is True
+    assert report["kinds"]["ack.queued"]["state"] == ledger.STATE_DEGRADED
+
+
+# ─── epoch id ──────────────────────────────────────────────────────────────────────
+
+
+def test_verify_output_always_carries_epoch_id(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    report = ledger.verify(home, "demo", "never-touched-task")
+    assert "epoch" in report
+    assert isinstance(report["epoch"], int)
+    assert report["epoch"] == 0  # 1a never bumps it — no sweep exists yet
+
+    state_dir = ledger.state_dir(home, "demo")
+    state_dir.mkdir(parents=True)
+    (state_dir / "epoch").write_text("7", encoding="utf-8")
+    report2 = ledger.verify(home, "demo", "never-touched-task")
+    assert report2["epoch"] == 7
+
+
+# ─── torn tail line ──────────────────────────────────────────────────────────────
+
+
+def test_torn_tail_line_is_tolerated(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    ref = _ref(home, project, "t1", "queue.uri")
+    ledger.record(ref, home / project / "queue" / "t1.uri", op=ledger.OP_UPDATE, content_hash="aaa")
+
+    path = ledger.ledger_path(home, project)
+    with path.open("ab") as fh:
+        fh.write(b'{"schema":1,"event_id":"deadbeef","task":"t1","kind":"queue.uri"')  # truncated
+
+    state, torn, corrupt = ledger.replay(home, project)
+    assert torn is True
+    assert corrupt == 1  # P1-D: corrupt_lines counts a torn tail too (torn_tail ⊆ corrupt_lines>0)
+    assert state["demo/queue/t1.uri"]["content_hash"] == "aaa"  # the earlier good line survives
+
+
+def test_torn_line_not_at_tail_is_skipped_without_raising(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    path = ledger.ledger_path(home, project)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(
+        b'{"garbled\n'
+        b'{"schema":1,"event_id":"e2","task":"t1","kind":"queue.uri","op":"update",'
+        b'"sidecar_relpath":"demo/queue/t1.uri","content_hash":"bbb"}\n'
+    )
+    state, torn, corrupt = ledger.replay(home, project)
+    assert torn is False  # only a TAIL parse failure sets torn_tail
+    # P1-D fix: a mid-file corrupt line is NOT torn_tail, but it must still be counted —
+    # previously this signal was lost entirely ("defensively skipped"), letting the
+    # neighboring good event's verify report a false OK (see the verify-level assertion
+    # in test_mid_file_corrupt_line_degrades_verify_for_the_whole_project below).
+    assert corrupt == 1
+    assert state["demo/queue/t1.uri"]["content_hash"] == "bbb"
+
+
+def test_mid_file_corrupt_line_degrades_verify_for_the_whole_project(tmp_path: Path) -> None:
+    """P1-D read side: a corrupt line NOT at the tail (sandwiched between two good lines)
+    must degrade verify — for the CORRUPTED task's own kind, AND (mirroring how
+    spool_overflow already taints project-wide, since 1a has no rotation/windowing yet —
+    a single growing events.jsonl per project) for a task that never appears anywhere near
+    the corrupt line. Before this fix, a mid-file corrupt line was 'defensively skipped'
+    with zero signal, so BOTH of these could false-report OK."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    ref = _ref(home, project, "t1", "ack.queued")
+    ledger.record(ref, home / project / "ack" / "t1.queued", op=ledger.OP_UPDATE, content_hash="aaa")
+
+    path = ledger.ledger_path(home, project)
+    with path.open("ab") as fh:
+        fh.write(b"{not even close to json}\n")  # sandwiched corrupt line, not the tail
+
+    ref2 = _ref(home, project, "t2", "ack.queued")
+    ledger.record(ref2, home / project / "ack" / "t2.queued", op=ledger.OP_UPDATE, content_hash="bbb")
+
+    # The neighboring task (t2) — its own ledger/actual agree perfectly — must NOT report a
+    # false OK just because the corruption sits between its line and t1's.
+    report_t2 = ledger.verify(home, project, "t2")
+    assert report_t2["corrupt_lines"] == 1
+    assert report_t2["kinds"]["ack.queued"]["state"] == ledger.STATE_DEGRADED
+
+    # A completely unrelated, never-touched task in the SAME project is tainted too (1a's
+    # events.jsonl has no rotation — the whole file is the "window" — same precedent as
+    # the spool_overflow sticky-marker test above).
+    report_fresh = ledger.verify(home, project, "never-touched")
+    assert report_fresh["corrupt_lines"] == 1
+    assert report_fresh["kinds"]["ack.queued"]["state"] == ledger.STATE_DEGRADED
+
+
+# ─── short write does not glue two events together ───────────────────────────────
+
+
+def test_short_write_is_spooled_and_the_next_append_never_glues_onto_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """P1-D write side / P1-gamma (fix3): a short ``os.write`` on the O_APPEND ledger fd
+    must be sealed with a trailing newline (never ``ftruncate`` — see P1-gamma below) so a
+    SUBSEQUENT good append lands as its own clean, parseable line — never glued onto
+    leftover partial bytes from the short write (which would corrupt/mask the adjacent
+    good event)."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    assert ledger.ensure_spool_ready(home, project)[0] is True  # probe pre-creates ledger-state/
+    real_write = os.write
+    calls = {"n": 0}
+
+    def flaky_write(fd, data):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_write(fd, data[: len(data) // 2])  # simulate a short write
+        return real_write(fd, data)
+
+    monkeypatch.setattr(ledger.os, "write", flaky_write)
+    monkeypatch.setattr(
+        ledger.os, "ftruncate", lambda fd, size: (_ for _ in ()).throw(AssertionError("ftruncate must never be called (P1-gamma)"))
+    )
+
+    ref1 = _ref(home, project, "t1", "ack.queued")
+    ledger.record(ref1, home / project / "ack" / "t1.queued", op=ledger.OP_UPDATE, content_hash="aaa")
+
+    # The short write must have been spooled (fail-open, but auditable) — never silently
+    # lost — and sealed with a trailing newline (P1-gamma: ftruncate is never attempted).
+    spool_path = ledger._spool_path(home, project)
+    assert spool_path.exists()
+    spool_entries = [json.loads(x) for x in spool_path.read_text(encoding="utf-8").strip().splitlines()]
+    assert any("short write" in e["err"] for e in spool_entries)
+    assert any("sealed-with-newline" in e["err"] for e in spool_entries)
+
+    ref2 = _ref(home, project, "t2", "ack.queued")
+    ledger.record(ref2, home / project / "ack" / "t2.queued", op=ledger.OP_UPDATE, content_hash="bbb")
+
+    # The second (real, un-flaky) append must land as its OWN clean, parseable line — not
+    # glued onto whatever partial bytes the short write left behind. The sealed partial
+    # line is itself still unparseable (P1-gamma: there is no more ftruncate to erase it),
+    # but it is ISOLATED by its own trailing newline — exactly one corrupt line, never
+    # glued onto t2's line before or after it.
+    state, torn, corrupt = ledger.replay(home, project)
+    assert corrupt == 1
+    assert torn is False
+    assert state["demo/ack/t2.queued"]["content_hash"] == "bbb"
+
+
+def test_seal_never_truncates_a_concurrent_appenders_already_committed_line(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """P1-gamma regression: the OLD seal computed ``current_size - written`` and
+    ``ftruncate``'d to it, reasoning that a single ``os.write`` on an ``O_APPEND`` fd is
+    "atomically positioned at whatever was EOF the instant it ran". That is true for OUR
+    write, but the ``fstat()`` feeding the truncate runs AFTER our (short) write returns —
+    if another process (dump/spawn/watchdog, all O_APPEND-ing the SAME events.jsonl) lands
+    its own fully-formed, already-committed line in that window, ``fstat()`` reports a size
+    that includes THEIR bytes too, and ``ftruncate(fd, current_size - written)`` chops the
+    last ``written`` bytes off the file — which are now the tail of THEIR line, destroying
+    a committed event with no trace. The fix abandons ftruncate entirely: nothing is EVER
+    deleted from the file once written. This test proves both halves: (1) ftruncate is
+    never invoked, and (2) the concurrent process's committed bytes are still physically
+    present in events.jsonl afterward (file size only grows) — the merged span is caught
+    as a corrupt line by replay()'s honest corrupt_lines/DEGRADED channel rather than
+    being silently destroyed."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    assert ledger.ensure_spool_ready(home, project)[0] is True
+    path = ledger.ledger_path(home, project)
+    real_write = os.write
+    calls = {"n": 0}
+
+    concurrent_event = {
+        "schema": 1,
+        "event_id": "11111111-1111-1111-1111-111111111111",
+        "ts": "2026-01-01T00:00:00.000000Z",
+        "task": "concurrent",
+        "kind": "ack.queued",
+        "op": ledger.OP_UPDATE,
+        "sidecar_relpath": f"{project}/ack/concurrent.queued",
+        "content_hash": "ccc",
+        "payload_ptr": f"{project}/ack/concurrent.queued",
+        "writer": "other-process",
+        "pid": 999999,
+        "source": "python",
+    }
+    concurrent_line = (json.dumps(concurrent_event, sort_keys=True) + "\n").encode("utf-8")
+
+    def flaky_write(fd, data):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            written = real_write(fd, data[: len(data) // 2])  # our short write lands first
+            # Simulate a DIFFERENT process's O_APPEND append landing on the SAME file in
+            # the window between our short write returning and our seal step running.
+            fd2 = os.open(str(path), os.O_WRONLY | os.O_APPEND)
+            try:
+                real_write(fd2, concurrent_line)
+            finally:
+                os.close(fd2)
+            return written
+        return real_write(fd, data)  # the seal's newline write
+
+    monkeypatch.setattr(ledger.os, "write", flaky_write)
+    monkeypatch.setattr(
+        ledger.os, "ftruncate", lambda fd, size: (_ for _ in ()).throw(AssertionError("ftruncate must never be called (P1-gamma)"))
+    )
+
+    ref1 = _ref(home, project, "t1", "ack.queued")
+    ledger.record(ref1, home / project / "ack" / "t1.queued", op=ledger.OP_UPDATE, content_hash="aaa")
+
+    # The concurrent process's raw bytes must still be on disk — never truncated away.
+    raw = path.read_bytes()
+    assert concurrent_line.rstrip(b"\n") in raw
+
+    # verify() must never claim OK for a project carrying this corruption (the honest
+    # corrupt_lines/DEGRADED channel, not a silent false-clean report).
+    report = ledger.verify(home, project, "t1")
+    assert report["corrupt_lines"] >= 1
+    assert report["kinds"]["ack.queued"]["state"] == ledger.STATE_DEGRADED
+
+
+# ─── concurrent interleaved appends ──────────────────────────────────────────────
+
+
+def test_concurrent_appends_all_land_and_parse(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    n_threads, per_thread = 8, 25
+
+    def worker(idx: int) -> None:
+        for i in range(per_thread):
+            ref = _ref(home, project, f"t{idx}", "queue.uri", writer=f"w{idx}")
+            ledger.record(
+                ref,
+                home / project / "queue" / f"t{idx}.uri",
+                op=ledger.OP_UPDATE,
+                content_hash=f"h{idx}-{i}",
+            )
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    state, torn, corrupt = ledger.replay(home, project)
+    assert torn is False
+    assert corrupt == 0
+    # last-write-wins per relpath: each thread's OWN relpath (t{idx}.uri) must end on
+    # that thread's LAST value — proving no event was corrupted/interleaved mid-line.
+    for idx in range(n_threads):
+        assert state[f"demo/queue/t{idx}.uri"]["content_hash"] == f"h{idx}-{per_thread - 1}"
+
+    # every appended line parses (no torn line anywhere except possibly the true tail,
+    # which is asserted False above) and the total count matches exactly.
+    events = ledger.tail(home, project, n=10_000)
+    assert len(events) == n_threads * per_thread
+
+
+# ─── secret-scan redaction ────────────────────────────────────────────────────────
+
+
+def test_secret_scan_redacts_bearer_token_in_delete_reason(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    ref = _ref(home, "demo", "t1", "queue.uri")
+    ledger.record(
+        ref,
+        home / "demo" / "queue" / "t1.uri",
+        op=ledger.OP_DELETE,
+        content_hash=None,
+        delete_reason="Authorization: Bearer abcdef0123456789abcdef",
+    )
+    events = ledger.tail(home, "demo", 10)
+    assert "Bearer" not in json.dumps(events)
+    assert events[0]["delete_reason"] == "[redacted:secret-scan]"
+
+
+def test_secret_scan_redacts_writer_field_not_just_delete_reason(tmp_path: Path) -> None:
+    """P1-2 fix: a secret-shaped value in ``writer`` (or ``kind``) must not leak in
+    plaintext just because the OLD code only ever redacted ``delete_reason`` — a hit on
+    ANY field must downgrade the whole event (kind + writer + delete_reason) to a
+    redacted placeholder, matching design §3.1's "命中拒记 payload"."""
+    home = tmp_path / "handoff"
+    secret = "sk-abcdefghijklmnopqrstuvwx"  # matches the sk-... secret pattern
+    ref = ledger.LedgerWrite(
+        home=home, project="demo", task="t1", kind="queue.uri", writer=secret
+    )
+    ledger.record(
+        ref, home / "demo" / "queue" / "t1.uri", op=ledger.OP_UPDATE, content_hash="aaa"
+    )
+    events = ledger.tail(home, "demo", 10)
+    assert secret not in json.dumps(events)
+    assert events[0]["writer"] == "[redacted:secret-scan]"
+    assert events[0]["kind"] == "[redacted:secret-scan]"
+    # content_hash / relpath are unaffected — only the caller-controlled string fields
+    # (kind/writer/delete_reason) are ever secret-scanned (payload is already minimized).
+    assert events[0]["content_hash"] == "aaa"
+
+
+# ─── P1-1: record() is a fail-open boundary for its own event construction ───────
+
+
+def test_record_never_raises_on_unserializable_content_hash(tmp_path: Path, capsys) -> None:
+    """A caller-supplied field that turns out to not be JSON-serializable (here:
+    ``content_hash`` — typed ``str | None`` but nothing enforces that at runtime) must
+    degrade to the spool + a stderr WARN, never raise into the caller (design §3.1:
+    "append 任何异常绝不阻断主流程" — that guarantee must hold for exceptions raised
+    during EVENT CONSTRUCTION, not just the final ``os.write``)."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    assert ledger.ensure_spool_ready(home, project)[0] is True
+    ref = _ref(home, project, "t1", "queue.md")
+
+    class _Unserializable:
+        def __repr__(self) -> str:
+            return "<unserializable>"
+
+    ledger.record(
+        ref,
+        home / project / "queue" / "t1.md",
+        op=ledger.OP_UPDATE,
+        content_hash=_Unserializable(),  # type: ignore[arg-type]
+    )
+    # No exception propagated (the test itself not raising IS half the assertion) — and
+    # the failure landed in the spool + WARNed on stderr, per the same AC-1 "spool+WARN"
+    # contract as a plain append failure.
+    spool_path = ledger._spool_path(home, project)
+    assert spool_path.exists()
+    spool_entries = spool_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(spool_entries) == 1
+    entry = json.loads(spool_entries[0])
+    assert entry["task"] == "t1"
+    assert "event construction failed" in entry["err"]
+    assert "event construction failed" in capsys.readouterr().err
+    # And the ledger file itself never got a malformed/partial line.
+    assert not ledger.ledger_path(home, project).exists()
+
+
+# ─── temp-path normalization (census §2) ─────────────────────────────────────────
+
+
+def test_atomic_replace_temp_file_never_counted_as_extra(tmp_path: Path) -> None:
+    # ack.queued, not queue.uri/queue.md: this test exercises the covered-kind
+    # extra-computation branch specifically (the UNVERIFIABLE kinds always report
+    # extra=[] unconditionally, which would make this assertion pass vacuously).
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    adir = home / project / "ack"
+    adir.mkdir(parents=True)
+    # Simulate a leftover temp file from a crashed atomic_replace (never cleaned up).
+    (adir / f".{task}.queued.tmp.12345.6789").write_text("partial", encoding="utf-8")
+    report = ledger.verify(home, project, task)
+    assert report["kinds"]["ack.queued"]["extra"] == []
+
+
+# ─── config.json ledger_shadow_projects (fail-closed / DEFAULT-OFF) ──────────────
+
+
+def test_config_ledger_shadow_projects_default_off(tmp_path: Path) -> None:
+    from handoff_fanout import config as _config
+
+    (tmp_path / "config.json").write_text("{}")
+    cfg = _config.load(home=tmp_path)
+    assert cfg.ledger_shadow_projects == []
+    assert cfg.ledger_enabled_for("any-project") is False
+
+
+def test_config_ledger_shadow_projects_explicit_list(tmp_path: Path) -> None:
+    from handoff_fanout import config as _config
+
+    (tmp_path / "config.json").write_text('{"ledger_shadow_projects": ["handoff-fanout"]}')
+    cfg = _config.load(home=tmp_path)
+    assert cfg.ledger_enabled_for("handoff-fanout") is True
+    assert cfg.ledger_enabled_for("other-project") is False
+
+
+def test_config_ledger_shadow_projects_typo_string_fails_closed(tmp_path: Path) -> None:
+    """A bare-string typo (``"handoff-fanout"`` instead of ``["handoff-fanout"]``) must
+    NEVER iterate into characters (the mandate-parser footgun) — fail closed to []."""
+    from handoff_fanout import config as _config
+
+    (tmp_path / "config.json").write_text('{"ledger_shadow_projects": "handoff-fanout"}')
+    cfg = _config.load(home=tmp_path)
+    assert cfg.ledger_shadow_projects == []
+
+
+def test_config_ledger_shadow_projects_corrupt_config_fails_closed(tmp_path: Path) -> None:
+    from handoff_fanout import config as _config
+
+    (tmp_path / "config.json").write_text("{not valid json")
+    cfg = _config.load(home=tmp_path)
+    assert cfg.ledger_shadow_projects == []
+    assert cfg.ledger_enabled_for("handoff-fanout") is False
+
+
+# ─── `handoff ledger` CLI ──────────────────────────────────────────────────────────
+
+
+def test_cli_probe_verify_tail_roundtrip(tmp_path: Path, monkeypatch, capsys) -> None:
+    home = tmp_path / "handoff"
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+
+    assert ledger.main(["probe", "--project", "demo"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("OK:")
+
+    ref = _ref(home, "demo", "t1", "queue.uri")
+    ledger.record(ref, home / "demo" / "queue" / "t1.uri", op=ledger.OP_UPDATE, content_hash="aaa")
+
+    rc = ledger.main(["verify", "--project", "demo", "--task", "t1"])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["task"] == "t1"
+    assert "epoch" in report
+
+    rc = ledger.main(["tail", "--project", "demo", "-n", "5"])
+    assert rc == 0
+    lines = [json.loads(x) for x in capsys.readouterr().out.strip().splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["kind"] == "queue.uri"
+
+
+def test_cli_append_refuses_when_project_not_shadow_enabled(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """P2-7 fix: without config.json opting the project into ledger_shadow_projects,
+    `handoff ledger append` must REFUSE — any session on the box could otherwise forge an
+    arbitrary event for a project that never enabled the shadow ledger and flip `verify`'s
+    three-state report for it."""
+    home = tmp_path / "handoff"
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    # No config.json at all -> ledger_shadow_projects defaults to [] (fail-closed).
+    rc = ledger.main(
+        [
+            "append",
+            "--project", "demo",
+            "--task", "t1",
+            "--kind", "queue.uri",
+            "--op", "update",
+            "--relpath", "demo/queue/t1.uri",
+            "--content-hash", "deadbeef",
+        ]
+    )
+    assert rc == 1
+    assert "refused" in capsys.readouterr().err
+    assert ledger.tail(home, "demo", 10) == []  # nothing was forged
+
+
+def test_cli_append_succeeds_when_project_shadow_enabled_and_forces_manual_source(
+    tmp_path: Path, monkeypatch
+) -> None:
+    home = tmp_path / "handoff"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+
+    rc = ledger.main(
+        [
+            "append",
+            "--project", "demo",
+            "--task", "t1",
+            "--kind", "queue.uri",
+            "--op", "update",
+            "--relpath", "demo/queue/t1.uri",
+            "--content-hash", "deadbeef",
+        ]
+    )
+    assert rc == 0
+    events = ledger.tail(home, "demo", 10)
+    assert events[0]["writer"] == "cli-manual"
+    assert events[0]["content_hash"] == "deadbeef"
+    # Forced regardless of caller intent — even if a future caller tried to spoof
+    # `source: "python"`, the CLI handler hardcodes "cli-manual" (see LedgerWrite build).
+    assert events[0]["source"] == "cli-manual"
+
+    report = ledger.verify(home, "demo", "t1")
+    # P2-7: visible, but does not change the (queue.uri is UNVERIFIABLE regardless) state.
+    assert report["manual_events"] == 1
+
+
+def test_cli_probe_reports_failure_exit_code(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "handoff"
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    project_dir = home / "demo"
+    project_dir.mkdir(parents=True)
+    (project_dir / "ledger-state").write_text("occupied", encoding="utf-8")
+    rc = ledger.main(["probe", "--project", "demo"])
+    assert rc == 1

@@ -58,12 +58,29 @@ from pathlib import Path
 
 from handoff_fanout import atomic
 from handoff_fanout import config as _config
+from handoff_fanout import ledger as _ledger
 from handoff_fanout import memory_baseline as _memory_baseline
 from handoff_fanout import spawn_nonce as _spawn_nonce
 from handoff_fanout import spawner_focus as _spawner_focus
 from handoff_fanout import succession_authority as _authority
 from handoff_fanout import worktree as _worktree
 from handoff_fanout.spawn_lock import LockHeld, project_spawn_lock
+
+# ─── HF-v2 Phase 1a event ledger (additive shadow observer, C0 boundary) ────────
+#
+# ``docs/ledger-writer-census.md`` §1.1 is the authoritative kind table. ``_lref``
+# returns ``None`` (a total no-op through every facade in ``ledger``/``atomic``) unless
+# ``project`` is in ``config.json``'s ``ledger_shadow_projects`` — the writer-supplied
+# context is built HERE (explicit, not stack introspection) so every call site stays a
+# one-line addition.
+
+
+def _lref(cfg: _config.Config, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
+    if not cfg.ledger_enabled_for(project):
+        return None
+    if not _ledger.is_spool_ready_cached(cfg.home, project):
+        return None  # probe failed → fail-closed for the rest of this process (§3.1 R3)
+    return _ledger.LedgerWrite(home=cfg.home, project=project, task=task, kind=kind, writer="spawn.py")
 
 # Kebab-case identity (same shape as dump.TASK_ID_RE / handoff_precheck.TASK_ID_RE — the engine's
 # established slug contract; kept local so spawn never imports dump).
@@ -154,6 +171,8 @@ def _build_uri(cfg: _config.Config, prompt_text: str) -> str:
 
 
 def _write_uri(
+    cfg: _config.Config,
+    project: str,
     queue_dir: Path,
     task: str,
     *,
@@ -182,13 +201,17 @@ def _write_uri(
     body = f"WORKSPACE={workspace}\nURI={uri}\nROLE={role_token}\n"
     if spawner_focus:
         body += f"SPAWNER_FOCUS={spawner_focus}\n"
-    atomic.atomic_replace(queue_dir / f"{task}.uri", body)
+    atomic.atomic_replace(
+        queue_dir / f"{task}.uri", body, ledger=_lref(cfg, project, task, "queue.uri")
+    )
 
 
 # ─── sidecar / workspace-file writers (watchdog contract) ──────────────────────
 
 
 def _write_sidecar(
+    cfg: _config.Config,
+    project: str,
     queue_dir: Path,
     task: str,
     *,
@@ -219,6 +242,7 @@ def _write_sidecar(
         queue_dir / f"{task}.singlepane",
         json.dumps(payload),
         # ← no indent= on purpose: single-line contract for the bash json_get reader
+        ledger=_lref(cfg, project, task, "queue.singlepane"),
     )
 
 
@@ -272,13 +296,21 @@ def _singlepane_workspace_json(
 # ─── rollback (fail-closed: never leave a partial intent) ──────────────────────
 
 
-def _rollback(queue_dir: Path, task: str, *, ws_file: Path | None = None) -> None:
-    for p in (queue_dir / f"{task}.uri", queue_dir / f"{task}.singlepane"):
+def _rollback(
+    cfg: _config.Config, project: str, queue_dir: Path, task: str, *, ws_file: Path | None = None
+) -> None:
+    for p, kind in (
+        (queue_dir / f"{task}.uri", "queue.uri"),
+        (queue_dir / f"{task}.singlepane", "queue.singlepane"),
+    ):
         with contextlib.suppress(OSError):
-            p.unlink(missing_ok=True)
+            _ledger.ledger_unlink(p, ledger=_lref(cfg, project, task, kind))
     if ws_file is not None:
+        # ws_file (the *.handoff.code-workspace) is deliberately OUT of 1a ledger scope
+        # (census §1.2: an editor payload, not a protocol sidecar) — the call still goes
+        # through the facade for a single delete code path, just with ledger=None.
         with contextlib.suppress(OSError):
-            ws_file.unlink(missing_ok=True)
+            _ledger.ledger_unlink(ws_file, ledger=None)
 
 
 def _remove_worktree_best_effort(
@@ -348,6 +380,7 @@ def _write_worktree_anchor(
         atomic.atomic_replace(
             ack_dir / f"{task}.worktree",
             json.dumps(_worktree_anchor_dict(result, src), ensure_ascii=False, indent=2) + "\n",
+            ledger=_lref(cfg, project, task, "ack.worktree"),
         )
     except OSError as e:
         _err(f"(non-fatal) could not write .worktree base-anchor: {e}")
@@ -359,7 +392,10 @@ def _remove_worktree_anchor_best_effort(cfg: _config.Config, project: str, task:
     another live session, so it is left intact (parity with NOT removing the reused worktree).
     Best-effort: a missing/locked anchor never raises over the original publish failure."""
     with contextlib.suppress(OSError):
-        (cfg.ack_dir(project) / f"{task}.worktree").unlink(missing_ok=True)
+        _ledger.ledger_unlink(
+            cfg.ack_dir(project) / f"{task}.worktree",
+            ledger=_lref(cfg, project, task, "ack.worktree"),
+        )
 
 
 # ─── per-isolation orchestration ───────────────────────────────────────────────
@@ -456,6 +492,9 @@ def _produce_singlepane(
     own_focus = os.path.realpath(str(ws_file))
     uri = _build_uri(cfg, prompt_text)
     try:
+        # ws_file (*.handoff.code-workspace) is out of 1a ledger scope — an editor
+        # payload, not a protocol sidecar (census §1.2) — so ``ledger=`` is omitted here
+        # (atomic_replace's default) rather than routed through a project ref.
         atomic.atomic_replace(
             ws_file,
             _singlepane_workspace_json(
@@ -463,6 +502,8 @@ def _produce_singlepane(
             ),
         )
         _write_sidecar(
+            cfg,
+            project,
             queue_dir,
             task,
             workspace=ws_file,
@@ -476,12 +517,12 @@ def _produce_singlepane(
         # WORKSPACE=real repo ⇒ SINGLEPANE path; spawner_focus drives the watchdog one-step focus-jump.
         # ROLE=coord iff this is a coordinator succession (single source of truth = the spawn role).
         _write_uri(
-            queue_dir, task, workspace=src, uri=uri,
+            cfg, project, queue_dir, task, workspace=src, uri=uri,
             is_coordinator=(role == ROLE_SUCCESSION), spawner_focus=spawner_focus,
         )
     except Exception as e:
         _err(f"singlepane spawn failed ({e}); rolling back partial intent")
-        _rollback(queue_dir, task, ws_file=ws_file)
+        _rollback(cfg, project, queue_dir, task, ws_file=ws_file)
         return EXIT_FAIL_CLOSED
     print(f"[spawn] ✅ singlepane intent for {project}/{task} (nonce {nonce})")
     return EXIT_OK
@@ -588,6 +629,8 @@ def _produce_worktree(
     _write_worktree_anchor(cfg, src, project, task, result)
     try:
         _write_sidecar(
+            cfg,
+            project,
             queue_dir,
             task,
             workspace=cws,
@@ -602,12 +645,12 @@ def _produce_worktree(
         # ROLE=coord iff this is a coordinator succession (single source of truth = the spawn role) —
         # mirrors create_worktree(is_coordinator=...) on this path.
         _write_uri(
-            queue_dir, task, workspace=wt, uri=uri,
+            cfg, project, queue_dir, task, workspace=wt, uri=uri,
             is_coordinator=(role == ROLE_SUCCESSION), spawner_focus=spawner_focus,
         )
     except Exception as e:
         _err(f"worktree publish failed ({e}); rolling back partial intent")
-        _rollback(queue_dir, task)
+        _rollback(cfg, project, queue_dir, task)
         # MUST 2 (p6a-fix1): only remove a worktree THIS call created. A reused one
         # (create_worktree's idempotent-adoption branch) may belong to another live
         # session / the previous relay leg — removing it would be data loss; we roll

@@ -953,8 +953,9 @@ def test_spawn_sidecar_wave_id_additive(tmp_path):
         isolation="worktree",
         predecessor_nonce=None,
     )
-    spawn._write_sidecar(queue, "t1", **base)
-    spawn._write_sidecar(queue, "t2", **base, wave_id="wave-9")
+    cfg = _config.Config(home=tmp_path)
+    spawn._write_sidecar(cfg, "demo", queue, "t1", **base)
+    spawn._write_sidecar(cfg, "demo", queue, "t2", **base, wave_id="wave-9")
     d1 = json.loads((queue / "t1.singlepane").read_text())
     d2 = json.loads((queue / "t2.singlepane").read_text())
     assert "wave_id" not in d1  # non-wave sidecar byte-shape unchanged
