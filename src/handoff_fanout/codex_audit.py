@@ -886,6 +886,70 @@ def append_disposition(project: str, task: str, disposition: dict) -> list[dict]
     return existing
 
 
+# F5 candidate 2: the exact field vocabulary the single-disposition CLI flags expose
+# (``--finding-id``/``--finding-hash``/.../``--material-note``). A ``--dispositions-file``
+# batch entry must match this 1:1 — no new fields invented (e.g. ``owner_override_ref``,
+# which ``validate_disposition_shape`` reads but no single-mode flag ever sets), so batch
+# mode grants no capability the single-flag CLI didn't already have.
+_DISPOSITION_CLI_FIELDS = frozenset(
+    {
+        "finding_id",
+        "finding_hash",
+        "original_severity",
+        "disposition",
+        "fix_commit",
+        "independent_reviewer_artifact",
+        "reviewer_session_id",
+        "owner_ack_token",
+        "scope_ruling",
+        "material_note",
+    }
+)
+
+
+def _check_dispositions_file_entry(entry: object) -> str | None:
+    """Shape-check ONE ``--dispositions-file`` array entry before it reaches
+    :func:`validate_disposition_shape` (which already requires a plain dict — this adds
+    the field-vocabulary check that mode doesn't need, since argparse's fixed flag set
+    already constrains it). Returns an error string, or ``None`` when the entry is a
+    dict containing only known CLI field names."""
+    if not isinstance(entry, dict):
+        return "must be a JSON object"
+    unknown = sorted(set(entry) - _DISPOSITION_CLI_FIELDS)
+    if unknown:
+        return f"unknown field(s): {', '.join(unknown)}"
+    return None
+
+
+def append_dispositions_batch(project: str, task: str, dispositions: list[dict]) -> list[dict]:
+    """Validate + append MULTIPLE dispositions as ONE atomic rewrite (F5 candidate 2:
+    ``--dispositions-file``). Mirrors :func:`append_disposition` exactly — same shape
+    validator, same per-task audit lock, same ``atomic_replace`` write — but batches
+    every entry into a SINGLE load-append-write critical section instead of N separate
+    ones, so a batch submission is truly all-or-nothing: either every entry lands, or
+    (on ANY shape error, pre-validated before the lock is even taken) none does — no
+    half-recorded batch. Raises ``ValueError`` naming the FIRST invalid entry's index +
+    reason, exactly like a single :func:`append_disposition` call raises for its one
+    entry — every disposition still goes through the identical validation
+    :func:`append_disposition` uses, batch mode just amortizes the lock+write over N.
+    """
+    for i, disposition in enumerate(dispositions):
+        err = validate_disposition_shape(disposition)
+        if err:
+            raise ValueError(f"item {i}: {err}")
+    lock = _audit_lock_path(project, task)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with atomic.acquire_dir_lock(lock, retries=5, wait_seconds=0.2):
+        existing = load_dispositions(project, task)
+        existing.extend(dispositions)
+        path = dispositions_path(project, task)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic.atomic_replace(
+            path, json.dumps(existing, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+        )
+    return existing
+
+
 # ─── Phase B gate: evaluate_audit_gate (G0-G9 — spec §1 / §5) ───────────────
 #
 # This is the *enforcement* layer. With the audit mandate OFF (the only state
@@ -2022,6 +2086,21 @@ def evaluate_audit_gate(
 
 
 def _resolve_project_workspace(args) -> tuple[str, Path]:
+    """Resolve (project, workspace) for a --task/--project/--workspace triple.
+
+    F5 candidate 1: when the caller gives NEITHER --project nor --workspace, first try
+    the per-task context cache a prior `handoff precheck --task <same task>` call may
+    have written (``handoff_precheck.write_task_context``). An explicit value on EITHER
+    flag always wins over the cache — unchanged from before this feature, so any
+    existing explicit-args invocation is byte-identical. No cache (or a stale one whose
+    workspace vanished) falls straight through to the pre-existing cwd-default
+    resolution: no new error, no new silent guess — the same default this helper has
+    always returned.
+    """
+    if args.workspace is None and args.project is None:
+        cached = _pc.load_task_context(args.task)
+        if cached is not None:
+            return cached
     workspace = Path(args.workspace).resolve() if args.workspace else Path.cwd().resolve()
     project = args.project or workspace.name
     return project, workspace
@@ -2029,8 +2108,19 @@ def _resolve_project_workspace(args) -> tuple[str, Path]:
 
 def _common_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--task", required=True, help="kebab-case task ID")
-    ap.add_argument("--project", default=None, help="project slug; defaults to basename(workspace)")
-    ap.add_argument("--workspace", default=None, help="abs path to project root; defaults to cwd")
+    ap.add_argument(
+        "--project",
+        default=None,
+        help="project slug; defaults to basename(workspace). If BOTH --project and "
+        "--workspace are omitted, a context cache written by a prior `handoff precheck` "
+        "call for the SAME --task is tried first (F5 candidate 1); falls back to "
+        "basename(workspace) when no cache exists.",
+    )
+    ap.add_argument(
+        "--workspace",
+        default=None,
+        help="abs path to project root; defaults to cwd (or the cached context — see --project)",
+    )
 
 
 def main_audit_run(argv: list[str] | None = None) -> int:
@@ -2130,19 +2220,44 @@ def main_audit_run(argv: list[str] | None = None) -> int:
 
 
 def main_audit_disposition(argv: list[str] | None = None) -> int:
-    """Validate + persist one disposition for an original codex finding."""
+    """Validate + persist one disposition for an original codex finding.
+
+    F5 candidate 2: ``--dispositions-file <path>`` accepts a JSON array of disposition
+    objects instead, so a caller with many findings can submit them in ONE call. Each
+    array entry uses exactly the single-mode field names (``finding_id``/``finding_hash``/
+    ``original_severity``/``disposition`` + the optional fields) — batch mode is a pure
+    aggregation of the SAME per-entry validation :func:`append_disposition` already runs
+    (via :func:`append_dispositions_batch`, which reuses :func:`validate_disposition_shape`
+    verbatim), never a relaxed/simplified check. "File wins" is NOT the semantics here
+    (unlike ``audit-close``'s ``--*-file`` flags): passing BOTH ``--dispositions-file`` and
+    any single-disposition flag is a hard error — a batch submission silently picking one
+    mode over the other could hide a caller mistake, so this is a firm either/or.
+    """
     ap = argparse.ArgumentParser(prog="handoff audit-disposition")
     _common_args(ap)
-    ap.add_argument("--finding-id", required=True)
-    ap.add_argument("--finding-hash", required=True)
-    ap.add_argument("--original-severity", required=True, choices=list(_pc.AUDIT_SEVERITIES))
-    ap.add_argument("--disposition", required=True, choices=list(_pc.DISPOSITION_TYPES))
+    ap.add_argument("--finding-id", default=None)
+    ap.add_argument("--finding-hash", default=None)
+    ap.add_argument("--original-severity", default=None, choices=list(_pc.AUDIT_SEVERITIES))
+    ap.add_argument("--disposition", default=None, choices=list(_pc.DISPOSITION_TYPES))
     ap.add_argument("--fix-commit", default=None)
     ap.add_argument("--independent-reviewer-artifact", default=None)
     ap.add_argument("--reviewer-session-id", default=None)
     ap.add_argument("--owner-ack-token", default=None)
     ap.add_argument("--scope-ruling", default=None)
     ap.add_argument("--material-note", default=None)
+    ap.add_argument(
+        "--dispositions-file",
+        default=None,
+        dest="dispositions_file",
+        help="path to a JSON array of disposition objects (batch mode); each object uses "
+        "the same field names as the single-disposition flags: finding_id/finding_hash/"
+        "original_severity/disposition (required) + fix_commit/"
+        "independent_reviewer_artifact/reviewer_session_id/owner_ack_token/scope_ruling/"
+        "material_note (optional, per-disposition-type rules unchanged). Mutually "
+        "exclusive with the single-disposition flags — passing both is a hard ERR-FATAL, "
+        "not a silent file-wins (a batch call is exactly the wrong place to guess which "
+        "mode the caller meant).",
+    )
     args = ap.parse_args(argv)
 
     if not _pc.TASK_ID_RE.match(args.task):
@@ -2153,29 +2268,106 @@ def main_audit_disposition(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"ERR-FATAL invalid-project-slug: {project!r}\n")
         return 1
 
-    disposition: dict = {
-        "finding_id": args.finding_id,
-        "finding_hash": args.finding_hash,
-        "original_severity": args.original_severity,
-        "disposition": args.disposition,
-    }
-    for key, val in (
-        ("fix_commit", args.fix_commit),
-        ("independent_reviewer_artifact", args.independent_reviewer_artifact),
-        ("reviewer_session_id", args.reviewer_session_id),
-        ("owner_ack_token", args.owner_ack_token),
-        ("scope_ruling", args.scope_ruling),
-        ("material_note", args.material_note),
-    ):
-        if val is not None:
-            disposition[key] = val
+    single_flags = (
+        ("--finding-id", args.finding_id),
+        ("--finding-hash", args.finding_hash),
+        ("--original-severity", args.original_severity),
+        ("--disposition", args.disposition),
+        ("--fix-commit", args.fix_commit),
+        ("--independent-reviewer-artifact", args.independent_reviewer_artifact),
+        ("--reviewer-session-id", args.reviewer_session_id),
+        ("--owner-ack-token", args.owner_ack_token),
+        ("--scope-ruling", args.scope_ruling),
+        ("--material-note", args.material_note),
+    )
+    single_flags_given = [name for name, val in single_flags if val is not None]
 
-    try:
-        append_disposition(project, args.task, disposition)
-    except ValueError as e:
-        sys.stderr.write(f"ERR-FATAL disposition-invalid: {e}\n")
-        return 1
-    sys.stdout.write(f"OK disposition-recorded: {args.finding_id} → {args.disposition}\n")
+    if args.dispositions_file:
+        if single_flags_given:
+            sys.stderr.write(
+                "ERR-FATAL dispositions-file-and-flags: --dispositions-file is mutually "
+                f"exclusive with the single-disposition flags; also given: "
+                f"{', '.join(single_flags_given)} — pass ONE mode, not both\n"
+            )
+            return 1
+        try:
+            raw = Path(args.dispositions_file).read_text(encoding="utf-8")
+        except OSError as e:
+            sys.stderr.write(f"ERR-FATAL dispositions-file-missing: {e}\n")
+            return 1
+        try:
+            batch = json.loads(raw)
+        except json.JSONDecodeError as e:
+            sys.stderr.write(f"ERR-FATAL dispositions-file-invalid: {e}\n")
+            return 1
+        if not isinstance(batch, list) or not batch:
+            sys.stderr.write(
+                "ERR-FATAL dispositions-file-invalid: must be a non-empty JSON array of "
+                "disposition objects\n"
+            )
+            return 1
+        dispositions: list[dict] = []
+        for i, entry in enumerate(batch):
+            shape_err = _check_dispositions_file_entry(entry)
+            if shape_err:
+                sys.stderr.write(
+                    f"ERR-FATAL dispositions-file-entry-invalid: item {i}: {shape_err}\n"
+                )
+                return 1
+            dispositions.append(entry)
+    else:
+        # Single mode — argparse used to enforce these 4 via required=True; moved to a
+        # code-level check so the SAME flags can stay optional at the parser level (batch
+        # mode needs them optional). Every EXISTING successful single-mode call already
+        # supplied all 4 (that's what required=True demanded), so this check is a no-op
+        # for them — behavior is unchanged for every call that used to succeed.
+        missing = [
+            name
+            for name, val in single_flags[:4]  # finding-id / finding-hash / severity / disposition
+            if val is None
+        ]
+        if missing:
+            sys.stderr.write(
+                f"ERR-FATAL missing-required: {', '.join(missing)} required (or use "
+                "--dispositions-file for batch mode)\n"
+            )
+            return 1
+        disposition: dict = {
+            "finding_id": args.finding_id,
+            "finding_hash": args.finding_hash,
+            "original_severity": args.original_severity,
+            "disposition": args.disposition,
+        }
+        for key, val in (
+            ("fix_commit", args.fix_commit),
+            ("independent_reviewer_artifact", args.independent_reviewer_artifact),
+            ("reviewer_session_id", args.reviewer_session_id),
+            ("owner_ack_token", args.owner_ack_token),
+            ("scope_ruling", args.scope_ruling),
+            ("material_note", args.material_note),
+        ):
+            if val is not None:
+                disposition[key] = val
+        dispositions = [disposition]
+
+    if args.dispositions_file:
+        # Batch mode: one atomic multi-entry rewrite (F5 candidate 2).
+        try:
+            append_dispositions_batch(project, args.task, dispositions)
+        except ValueError as e:
+            sys.stderr.write(f"ERR-FATAL disposition-invalid: {e}\n")
+            return 1
+    else:
+        # Single mode: the EXACT pre-candidate-2 call (append_disposition), so this
+        # path's behavior — including the ValueError message text — is byte-identical
+        # to before this feature existed.
+        try:
+            append_disposition(project, args.task, dispositions[0])
+        except ValueError as e:
+            sys.stderr.write(f"ERR-FATAL disposition-invalid: {e}\n")
+            return 1
+    for d in dispositions:
+        sys.stdout.write(f"OK disposition-recorded: {d['finding_id']} → {d['disposition']}\n")
     return 0
 
 
