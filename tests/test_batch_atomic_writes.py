@@ -65,13 +65,13 @@ def record_atomic(monkeypatch):
     real_replace = atomic.atomic_replace
     real_fsync = atomic.write_with_fsync
 
-    def rec_replace(path, content):
+    def rec_replace(path, content, **kwargs):
         calls.append(("replace", Path(path)))
-        return real_replace(path, content)
+        return real_replace(path, content, **kwargs)
 
-    def rec_fsync(path, content):
+    def rec_fsync(path, content, **kwargs):
         calls.append(("fsync", Path(path)))
-        return real_fsync(path, content)
+        return real_fsync(path, content, **kwargs)
 
     monkeypatch.setattr(atomic, "atomic_replace", rec_replace)
     monkeypatch.setattr(atomic, "write_with_fsync", rec_fsync)

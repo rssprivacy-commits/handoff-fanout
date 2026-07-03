@@ -265,12 +265,12 @@ def test_worktree_publish_holds_project_spawn_lock(
     real_write_uri = spawn._write_uri
 
     def probe(
-        queue_dir: Path, task: str, *, workspace: Path, uri: str,
+        cfg, proj: str, queue_dir: Path, task: str, *, workspace: Path, uri: str,
         is_coordinator: bool, spawner_focus=None,
     ) -> None:
         seen["lock_held"] = (home / project / ".spawn.lock").is_dir()
         real_write_uri(
-            queue_dir, task, workspace=workspace, uri=uri,
+            cfg, proj, queue_dir, task, workspace=workspace, uri=uri,
             is_coordinator=is_coordinator, spawner_focus=spawner_focus,
         )
 

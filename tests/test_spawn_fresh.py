@@ -576,12 +576,12 @@ def test_singlepane_succession_publish_holds_project_spawn_lock(tmp_path, monkey
     real_write_uri = spawn._write_uri
 
     def probe(
-        queue_dir: Path, task: str, *, workspace: Path, uri: str,
+        cfg, project: str, queue_dir: Path, task: str, *, workspace: Path, uri: str,
         is_coordinator: bool, spawner_focus=None,
     ) -> None:
         seen["lock_held"] = (home / PROJECT / ".spawn.lock").is_dir()
         real_write_uri(
-            queue_dir, task, workspace=workspace, uri=uri,
+            cfg, project, queue_dir, task, workspace=workspace, uri=uri,
             is_coordinator=is_coordinator, spawner_focus=spawner_focus,
         )
 

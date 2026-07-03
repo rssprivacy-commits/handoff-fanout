@@ -24,12 +24,19 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from handoff_fanout import ledger as _ledger
 
-def atomic_create(path: Path) -> bool:
+
+def atomic_create(path: Path, *, ledger: _ledger.LedgerWrite | None = None) -> bool:
     """Create an empty file atomically.
 
     Returns ``True`` if this process created the file, ``False`` if another
     process beat us to it (race-safe). Raises on any other ``OSError``.
+
+    ``ledger`` (HF-v2 Phase 1a, additive/shadow — see :mod:`handoff_fanout.ledger`):
+    when supplied, a create event is recorded AFTER this call actually created the
+    file (never on the ``False``/lost-the-race branch — that write is not ours).
+    ``None`` (the default) is a total no-op, so every pre-1a caller is untouched.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -41,26 +48,32 @@ def atomic_create(path: Path) -> bool:
     finally:
         os.close(fd)
     _fsync_dir(path.parent)
+    _ledger.record(ledger, path, op=_ledger.OP_CREATE, content_hash=_ledger.content_hash16(b""))
     return True
 
 
-def write_with_fsync(path: Path, content: str) -> None:
+def write_with_fsync(path: Path, content: str, *, ledger: _ledger.LedgerWrite | None = None) -> None:
     """Write ``content`` to ``path`` and fsync both the file and its parent.
 
     Overwrites any existing file. The fsync-parent step is what makes the
     new file's directory entry durable after a power cut.
+
+    ``ledger``: see :func:`atomic_create`'s docstring — recorded as an update event
+    after the write succeeds; ``None`` is a total no-op.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
+    data = content.encode("utf-8")
     fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
     try:
-        os.write(fd, content.encode("utf-8"))
+        os.write(fd, data)
         os.fsync(fd)
     finally:
         os.close(fd)
     _fsync_dir(path.parent)
+    _ledger.record(ledger, path, op=_ledger.OP_UPDATE, content_hash=_ledger.content_hash16(data))
 
 
-def atomic_replace(path: Path, content: str) -> None:
+def atomic_replace(path: Path, content: str, *, ledger: _ledger.LedgerWrite | None = None) -> None:
     """Atomically replace ``path``'s contents with ``content``.
 
     Unlike :func:`write_with_fsync` (which uses ``O_TRUNC`` in place and
@@ -70,6 +83,11 @@ def atomic_replace(path: Path, content: str) -> None:
     full old content or the full new content, never a partial state. Required
     wherever a hash-verified artifact (e.g. retro evidence) is overwritten
     while other tabs may be reading it.
+
+    ``ledger``: see :func:`atomic_create`'s docstring — recorded as an update event
+    after ``os.replace`` succeeds; ``None`` is a total no-op. NOTE the temp file name
+    (``.{name}.tmp.<pid>.<ns>``) is exactly what ``docs/ledger-writer-census.md`` §2's
+    normalization rule tells a real-filesystem scan to ignore.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
@@ -92,6 +110,7 @@ def atomic_replace(path: Path, content: str) -> None:
             tmp.unlink()
         raise
     _fsync_dir(path.parent)
+    _ledger.record(ledger, path, op=_ledger.OP_UPDATE, content_hash=_ledger.content_hash16(data))
 
 
 def _fsync_dir(path: Path) -> None:
