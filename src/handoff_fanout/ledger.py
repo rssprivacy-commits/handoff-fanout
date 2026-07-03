@@ -66,14 +66,12 @@ STATE_UNVERIFIABLE = "UNVERIFIABLE"
 
 COVERED_KINDS: frozenset[str] = frozenset(
     {
-        "queue.done",
         "ack.queued",
         "ack.singlepane_busy",
         "ack.old_ready",
         "batch.manifest",
         "batch.fanin_blocked",
         "batch.sub.done",
-        "batch.sub.blocked",
         "batch.sub.env",
     }
 )
@@ -85,6 +83,25 @@ UNVERIFIABLE_KINDS: dict[str, list[str]] = {
     "ack.spawned": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
     "ack.submitted": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
     "launched": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
+    # P1-alpha (fix3): three independent uncovered writers, none through the ledger=
+    # facade — the census's original "instruction-text writer" blind spot (templates.py /
+    # retro_gate.py teach a bare `touch`) plus a third, non-dump python module
+    # (codex_audit.py) that writes this kind directly on every succession relay.
+    "queue.done": [
+        "python-uncovered: codex_audit.py:2366-2377 succession_relay `done_path.write_text(...)` "
+        "on EVERY coordinator succession/handoff — never routed through ledger_write_text()",
+        "out-of-band: templates.py:338 teaches the AI session `touch {handoff_home}/{project}/queue/{task}.done`",
+        "out-of-band: retro_gate.py:459 teaches the AI session `touch {queue_dir}/{task}.done` "
+        "(the give-up path on a blocked retro gate)",
+    ],
+    # P1-beta (fix3): watchdog.py's own mode-4 recovery instructions (printed to a human/
+    # AI operator, not a python call site) hand-write this kind — an out-of-band writer
+    # the census's original code-only scan never surfaced.
+    "batch.sub.blocked": [
+        "out-of-band: watchdog.py:251 mode-4 (529-suspected) recovery instructions teach "
+        "the operator/AI session `touch {batch_dir}/{sub_id}.blocked` (the give-up path "
+        "that triggers degraded fan-in) — never routed through the facade",
+    ],
     # Mixed ownership (design v3.3 §0/§1.2): python (dump.py/spawn.py) creates/updates/
     # deletes it via the facade, but install/auto-continue.sh (bash, out-of-band) ALSO
     # consumes it — `mv "$URI_FILE" "$LAUNCHED_FILE"` on dispatch, and restores it via
@@ -113,6 +130,12 @@ UNVERIFIABLE_KINDS: dict[str, list[str]] = {
         "queue/<task>.BLOCKED.md (echo instructions + a heredoc), never through the facade",
         "python-uncovered: watchdog.py _mark_orphan (mode 5, watchdog.py:840) "
         "write_with_fsync's queue/<task>.BLOCKED.md directly — no ledger= kwarg",
+        # fix3 P1-delta rescan (non-dump-family python module sweep, `open(...'a')` idiom
+        # the earlier write-primitive grep missed entirely): a THIRD, independent uncovered
+        # writer — doesn't change this kind's classification (already UNVERIFIABLE above),
+        # recorded for census completeness per the "honest coverage" DoD.
+        "python-uncovered: retro_gate.py:463 _write_blocked_md bare `open(target, \"a\")`'s "
+        "queue/<task>.BLOCKED.md directly — no ledger= kwarg, no atomic.py chokepoint at all",
     ],
     "ack.worktree": [
         "python-uncovered: worktree.py gc (worktree.py:1387, :1410) bare "
@@ -307,33 +330,39 @@ def is_spool_ready_cached(home: Path, project: str) -> bool:
 # ─── append (the single O_APPEND write, design §3.1) ─────────────────────────────
 
 
-def _seal_short_write(fd: int, written: int) -> str:
+def _seal_short_write(fd: int) -> str:
     """Best-effort damage control for a short ``os.write`` to the ``O_APPEND`` ledger fd
     (P1-D: an un-truncated partial line would sit at the tail with no trailing newline,
     so the NEXT successful append glues onto it — one unparseable line instead of two
     good ones being separated by a corrupt one).
 
-    1. Try to ``ftruncate`` back to the offset the file was at right before THIS write.
-       Derived as ``current_size - written`` (never a separately-captured pre-write
-       ``fstat``): a single ``os.write`` on an ``O_APPEND`` fd is atomically positioned at
-       whatever was EOF the instant it ran, so subtracting exactly what WE wrote recovers
-       that instant's EOF without an earlier (racy, could be stale vs. a concurrent
-       appender) snapshot. Success = as if this append never touched the file.
-    2. If truncate fails, seal with a trailing newline instead — the partial (still
-       corrupt) line at least owns its own line and can never glue onto whatever the next
-       successful append writes.
-    3. If BOTH fail, there is nothing left to do locally; the caller's spool record is
-       tagged ``partial_bytes_left`` so an operator / verify consumer knows raw, unsealed
-       partial bytes remain in ``events.jsonl``.
+    P1-gamma (fix3): this used to try ``ftruncate`` back to ``current_size - written``
+    first. That reasoning silently assumed the bytes between our short write and the
+    ``fstat()`` call were still ours. They are not, under real concurrency: dump/spawn/
+    watchdog all open the SAME ``events.jsonl`` with ``O_APPEND`` and may complete their
+    own (fully-formed, already-committed) append in that exact window. ``fstat()`` then
+    reports a size that includes THEIR bytes too, and ``ftruncate(fd, current_size -
+    written)`` chops the last ``written`` bytes off the file — which, at that point, are
+    the tail of THEIR line, not ours. That truncates (partially or wholly) an event
+    another process already committed, with no trace it ever happened. A pre-write
+    ``fstat`` snapshot would be equally racy (stale the instant a concurrent appender
+    lands between the snapshot and the truncate), so there is no safe offset to compute
+    ftruncate against — the fix is to never call it.
+
+    So the ONLY repair attempted now is sealing with a trailing newline: the partial
+    (still corrupt) line at least stops accepting more bytes and can never glue onto
+    whatever the NEXT successful append writes. This can still leave an already-landed
+    concurrent line glued onto the tail of our own partial bytes with no leading
+    separator (unavoidable once our short write is already on disk — we cannot insert a
+    newline before bytes we already wrote) — that merged span shows up as ONE corrupt,
+    unparseable line rather than being silently destroyed; ``replay()``'s
+    ``corrupt_lines`` count (see below) is the honest channel that surfaces it as
+    DEGRADED instead of a false OK. If even the seal write fails, the caller's spool
+    record is tagged ``partial_bytes_left`` so an operator / verify consumer knows raw,
+    unsealed partial bytes remain in ``events.jsonl``.
 
     Returns a short tag folded into the spool's ``err`` field by the caller.
     """
-    try:
-        current_size = os.fstat(fd).st_size
-        os.ftruncate(fd, current_size - written)
-        return "truncated"
-    except OSError:
-        pass
     try:
         os.write(fd, b"\n")
         return "sealed-with-newline"
@@ -351,7 +380,7 @@ def _append_line(home: Path, project: str, line: bytes, *, task: str, relpath: s
         try:
             written = os.write(fd, line)
             if written != len(line):
-                outcome = _seal_short_write(fd, written)
+                outcome = _seal_short_write(fd)
                 raise OSError(f"short write to {path}: {written}/{len(line)} bytes ({outcome})")
         finally:
             os.close(fd)

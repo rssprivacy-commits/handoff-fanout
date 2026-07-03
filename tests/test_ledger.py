@@ -372,6 +372,59 @@ def test_batch_corrupted_and_fanin_env_are_unverifiable_after_watchdog_reclassif
         assert ledger.UNVERIFIABLE_KINDS[kind]  # non-empty uncovered-writer note
 
 
+# ─── P1-alpha/beta (fix3): instruction-text writers + a non-dump python module the ──
+# census's original write-surface scan structurally could not see — grep only finds
+# python call sites, never (a) prose that TEACHES a session/operator a bare shell
+# command, nor (b) python modules outside dump.py/spawn.py that write an in-scope kind
+# directly. Both are real writers of already in-scope kinds; per AC-1 either forces the
+# whole kind UNVERIFIABLE, even on a perfectly clean facade round-trip.
+
+
+def test_queue_done_is_unverifiable_third_recurrence_of_the_same_defect_class(tmp_path: Path) -> None:
+    """P1-alpha: THREE independent uncovered writers for `queue.done` — (1) codex_audit.py
+    :2366-2377 succession_relay writes `done_path.write_text(...)` directly on every
+    coordinator handoff (a non-dump/spawn python module, not an out-of-band prose writer);
+    (2) templates.py:338 teaches the AI session a bare `touch .../{task}.done`; (3)
+    retro_gate.py:459 teaches the same on the blocked-retro give-up path. This is the
+    THIRD recurrence of "census's write-surface enumeration structurally blind to a
+    writer class" (fix2 was watchdog.py/worktree.py/gc_singlepane.py bare python
+    call-sites) — this time instruction-text writers AND a non-dump python module."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    assert "queue.done" in ledger.UNVERIFIABLE_KINDS
+    assert "queue.done" not in ledger.COVERED_KINDS
+    assert len(ledger.UNVERIFIABLE_KINDS["queue.done"]) >= 3
+    path = home / project / "queue" / f"{task}.done"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ledger.ledger_touch(path, ledger=_ref(home, project, task, "queue.done"))
+    report = ledger.verify(home, project, task)
+    kind_report = report["kinds"]["queue.done"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+
+
+def test_batch_sub_blocked_is_unverifiable_out_of_band_watchdog_recovery_instructions(
+    tmp_path: Path,
+) -> None:
+    """P1-beta: watchdog.py:251's mode-4 (529-suspected) recovery text teaches an
+    operator/AI session `touch {batch_dir}/{sub_id}.blocked` as the designed give-up path
+    that triggers degraded fan-in — an out-of-band writer of an in-scope kind, structurally
+    identical to templates.py's BLOCKED.md/heartbeat prose (fix1/fix2), just not caught
+    until this census re-scan."""
+    home = tmp_path / "handoff"
+    project, batch_id, sub_id = "demo", "b1", "s1"
+    assert "batch.sub.blocked" in ledger.UNVERIFIABLE_KINDS
+    assert "batch.sub.blocked" not in ledger.COVERED_KINDS
+    path = home / project / "batches" / batch_id / f"{sub_id}.blocked"
+    atomic.write_with_fsync(path, "v1", ledger=_ref(home, project, sub_id, "batch.sub.blocked"))
+    report = ledger.verify(home, project, sub_id)
+    kind_report = report["kinds"]["batch.sub.blocked"]
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
+
+
 # ─── fault injection: ledger/ read-only ──────────────────────────────────────────
 
 
@@ -635,10 +688,11 @@ def test_mid_file_corrupt_line_degrades_verify_for_the_whole_project(tmp_path: P
 def test_short_write_is_spooled_and_the_next_append_never_glues_onto_it(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """P1-D write side: a short ``os.write`` on the O_APPEND ledger fd must be sealed
-    (best-effort ``ftruncate`` back to the pre-write offset) so a SUBSEQUENT good append
-    lands as its own clean, parseable line — never glued onto leftover partial bytes from
-    the short write (which would corrupt/mask the adjacent good event)."""
+    """P1-D write side / P1-gamma (fix3): a short ``os.write`` on the O_APPEND ledger fd
+    must be sealed with a trailing newline (never ``ftruncate`` — see P1-gamma below) so a
+    SUBSEQUENT good append lands as its own clean, parseable line — never glued onto
+    leftover partial bytes from the short write (which would corrupt/mask the adjacent
+    good event)."""
     home = tmp_path / "handoff"
     project = "demo"
     assert ledger.ensure_spool_ready(home, project)[0] is True  # probe pre-creates ledger-state/
@@ -652,68 +706,106 @@ def test_short_write_is_spooled_and_the_next_append_never_glues_onto_it(
         return real_write(fd, data)
 
     monkeypatch.setattr(ledger.os, "write", flaky_write)
+    monkeypatch.setattr(
+        ledger.os, "ftruncate", lambda fd, size: (_ for _ in ()).throw(AssertionError("ftruncate must never be called (P1-gamma)"))
+    )
 
     ref1 = _ref(home, project, "t1", "ack.queued")
     ledger.record(ref1, home / project / "ack" / "t1.queued", op=ledger.OP_UPDATE, content_hash="aaa")
 
-    # The short write must have been spooled (fail-open, but auditable) — never silently lost.
+    # The short write must have been spooled (fail-open, but auditable) — never silently
+    # lost — and sealed with a trailing newline (P1-gamma: ftruncate is never attempted).
     spool_path = ledger._spool_path(home, project)
     assert spool_path.exists()
     spool_entries = [json.loads(x) for x in spool_path.read_text(encoding="utf-8").strip().splitlines()]
     assert any("short write" in e["err"] for e in spool_entries)
+    assert any("sealed-with-newline" in e["err"] for e in spool_entries)
 
     ref2 = _ref(home, project, "t2", "ack.queued")
     ledger.record(ref2, home / project / "ack" / "t2.queued", op=ledger.OP_UPDATE, content_hash="bbb")
 
     # The second (real, un-flaky) append must land as its OWN clean, parseable line — not
-    # glued onto whatever partial bytes the short write left behind.
+    # glued onto whatever partial bytes the short write left behind. The sealed partial
+    # line is itself still unparseable (P1-gamma: there is no more ftruncate to erase it),
+    # but it is ISOLATED by its own trailing newline — exactly one corrupt line, never
+    # glued onto t2's line before or after it.
     state, torn, corrupt = ledger.replay(home, project)
-    assert corrupt == 0
+    assert corrupt == 1
     assert torn is False
     assert state["demo/ack/t2.queued"]["content_hash"] == "bbb"
 
 
-def test_short_write_falls_back_to_newline_seal_when_truncate_fails(
+def test_seal_never_truncates_a_concurrent_appenders_already_committed_line(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """The ftruncate-fails fallback: seal the partial line with a trailing newline so it
-    owns its own (still corrupt, but ISOLATED) line rather than merging with whatever the
-    next successful append writes."""
+    """P1-gamma regression: the OLD seal computed ``current_size - written`` and
+    ``ftruncate``'d to it, reasoning that a single ``os.write`` on an ``O_APPEND`` fd is
+    "atomically positioned at whatever was EOF the instant it ran". That is true for OUR
+    write, but the ``fstat()`` feeding the truncate runs AFTER our (short) write returns —
+    if another process (dump/spawn/watchdog, all O_APPEND-ing the SAME events.jsonl) lands
+    its own fully-formed, already-committed line in that window, ``fstat()`` reports a size
+    that includes THEIR bytes too, and ``ftruncate(fd, current_size - written)`` chops the
+    last ``written`` bytes off the file — which are now the tail of THEIR line, destroying
+    a committed event with no trace. The fix abandons ftruncate entirely: nothing is EVER
+    deleted from the file once written. This test proves both halves: (1) ftruncate is
+    never invoked, and (2) the concurrent process's committed bytes are still physically
+    present in events.jsonl afterward (file size only grows) — the merged span is caught
+    as a corrupt line by replay()'s honest corrupt_lines/DEGRADED channel rather than
+    being silently destroyed."""
     home = tmp_path / "handoff"
     project = "demo"
-    assert ledger.ensure_spool_ready(home, project)[0] is True  # probe pre-creates ledger-state/
+    assert ledger.ensure_spool_ready(home, project)[0] is True
+    path = ledger.ledger_path(home, project)
     real_write = os.write
     calls = {"n": 0}
+
+    concurrent_event = {
+        "schema": 1,
+        "event_id": "11111111-1111-1111-1111-111111111111",
+        "ts": "2026-01-01T00:00:00.000000Z",
+        "task": "concurrent",
+        "kind": "ack.queued",
+        "op": ledger.OP_UPDATE,
+        "sidecar_relpath": f"{project}/ack/concurrent.queued",
+        "content_hash": "ccc",
+        "payload_ptr": f"{project}/ack/concurrent.queued",
+        "writer": "other-process",
+        "pid": 999999,
+        "source": "python",
+    }
+    concurrent_line = (json.dumps(concurrent_event, sort_keys=True) + "\n").encode("utf-8")
 
     def flaky_write(fd, data):
         calls["n"] += 1
         if calls["n"] == 1:
-            return real_write(fd, data[: len(data) // 2])
-        return real_write(fd, data)
+            written = real_write(fd, data[: len(data) // 2])  # our short write lands first
+            # Simulate a DIFFERENT process's O_APPEND append landing on the SAME file in
+            # the window between our short write returning and our seal step running.
+            fd2 = os.open(str(path), os.O_WRONLY | os.O_APPEND)
+            try:
+                real_write(fd2, concurrent_line)
+            finally:
+                os.close(fd2)
+            return written
+        return real_write(fd, data)  # the seal's newline write
 
     monkeypatch.setattr(ledger.os, "write", flaky_write)
-    monkeypatch.setattr(ledger.os, "ftruncate", lambda fd, size: (_ for _ in ()).throw(OSError("nope")))
+    monkeypatch.setattr(
+        ledger.os, "ftruncate", lambda fd, size: (_ for _ in ()).throw(AssertionError("ftruncate must never be called (P1-gamma)"))
+    )
 
     ref1 = _ref(home, project, "t1", "ack.queued")
     ledger.record(ref1, home / project / "ack" / "t1.queued", op=ledger.OP_UPDATE, content_hash="aaa")
-    spool_path = ledger._spool_path(home, project)
-    entry = json.loads(spool_path.read_text(encoding="utf-8").strip().splitlines()[0])
-    assert "sealed-with-newline" in entry["err"]
 
-    # Restore ftruncate for the second (real) append.
-    monkeypatch.undo()
-    monkeypatch.setattr(ledger.os, "write", flaky_write)
+    # The concurrent process's raw bytes must still be on disk — never truncated away.
+    raw = path.read_bytes()
+    assert concurrent_line.rstrip(b"\n") in raw
 
-    ref2 = _ref(home, project, "t2", "ack.queued")
-    ledger.record(ref2, home / project / "ack" / "t2.queued", op=ledger.OP_UPDATE, content_hash="bbb")
-
-    # The sealed partial line is its OWN corrupt line (isolated, not merged with t2's good
-    # line) — replay must still recover t2 cleanly, and torn_tail stays False (the corrupt
-    # line is NOT the tail; t2's good line is).
-    state, torn, corrupt = ledger.replay(home, project)
-    assert torn is False
-    assert corrupt == 1  # exactly the sealed partial line, isolated
-    assert state["demo/ack/t2.queued"]["content_hash"] == "bbb"
+    # verify() must never claim OK for a project carrying this corruption (the honest
+    # corrupt_lines/DEGRADED channel, not a silent false-clean report).
+    report = ledger.verify(home, project, "t1")
+    assert report["corrupt_lines"] >= 1
+    assert report["kinds"]["ack.queued"]["state"] == ledger.STATE_DEGRADED
 
 
 # ─── concurrent interleaved appends ──────────────────────────────────────────────

@@ -2,6 +2,17 @@
 
 worktree 分支：`handoff/sw-hfv2-1a-ledger`（commit `9240f8b`，base `main@0e1b332`，**未合 main**）
 
+> **🔴 fix3 覆盖率订正（如实声明，本节权威覆盖下方 §1/§4 的原始数字）**：本报告 §1/§4 写于初版
+> 交付时，当时census尚未经过 fix1/fix2/fix3 三轮外脑对抗审 + 治本重扫。**当前真实状态**（详见
+> `docs/ledger-writer-census.md` §1.1/§1.1b/§7，那里才是权威 SOT）：22 个已登记 kind 里只有
+> **7 个**（`ack.queued`/`ack.singlepane_busy`/`ack.old_ready`/`batch.manifest`/
+> `batch.fanin_blocked`/`batch.sub.done`/`batch.sub.env`）真正 covered；`queue.md`/`queue.uri`/
+> `queue.singlepane`/`queue.done`/`queue.BLOCKED.md`/`ack.worktree`/`batch.sub.blocked` 等
+> **均已重分类为 UNVERIFIABLE**——下面 §1「12 covered + 5 UNVERIFIABLE」与 §4「python-covered
+> kinds 全 OK」列出的 `queue.md`/`queue.uri`/`queue.singlepane`/`queue.done`/`ack.worktree`/
+> `queue.BLOCKED.md` 六项，**均已不再准确**，保留原文只为如实记录当时的（不完整）状态，
+> 请勿据此判断当前 verify 行为。
+
 ## 0. Phase 0 发现：brief 引用的设计稿在本 worktree 里不存在
 
 `brief` 要求 Read `audits/hf-v2-evolution-design.md`，但该文件在本 worktree（以及任何 git 历史/分支）里都不存在——它只作为**未提交（`?? `）文件**存在于中枢的主 checkout `~/Projects/handoff-fanout/audits/` 下。已确认版本 = v3.3（R4 mini-verdict 已折入）。这不是我可以「顺着走」的小事——若直接假设文件不存在=设计未定稿而自行编造 scope，会产出「精美的错误答案」；已改为直接读中枢主 checkout 里的那份 v3.3 全文（134 行，只读，未改动/未纳入本次改动范围）。**给中枢的信号**：worktree worker 若被要求读一个未提交到 git 的中枢产物，路径解析会静默失败（`Read` 报 file not found 但不说明"其实在别的 checkout"）——以后跨 worktree 派工前，建议中枢把这类必读设计稿先 `git add`（哪怕只 add 不 commit，worktree 也看不到 untracked 文件；必须至少 commit 到一个 worker 能 fetch 到的分支/或直接把内容嵌进 brief）。
