@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -66,7 +67,6 @@ STATE_UNVERIFIABLE = "UNVERIFIABLE"
 COVERED_KINDS: frozenset[str] = frozenset(
     {
         "queue.md",
-        "queue.uri",
         "queue.singlepane",
         "queue.done",
         "queue.BLOCKED.md",
@@ -92,6 +92,13 @@ UNVERIFIABLE_KINDS: dict[str, list[str]] = {
     "ack.spawned": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
     "ack.submitted": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
     "launched": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
+    # Mixed ownership (design v3.3 §0/§1.2): python (dump.py/spawn.py) creates/updates/
+    # deletes it via the facade, but install/auto-continue.sh (bash, out-of-band) ALSO
+    # consumes it — `mv "$URI_FILE" "$LAUNCHED_FILE"` on dispatch, and restores it via
+    # `mv "$LAUNCHED_FILE" "$URI_FILE"` on a retry/defer path. python-side coverage alone
+    # can never make this kind's on-disk state fully explained; per AC-1 any uncovered
+    # possible writer forces the WHOLE kind to UNVERIFIABLE, not just the delete side.
+    "queue.uri": ["out-of-band: install/auto-continue.sh (bash) mv's queue/<task>.uri -> launched/<task>-*.txt on dispatch (and back, on retry)"],
 }
 
 # kind -> (subdir, filename template). Drives both the real facade call sites' kind
@@ -133,6 +140,7 @@ class LedgerWrite:
     task: str
     kind: str
     writer: str
+    source: str = "python"
 
 
 # ─── paths ───────────────────────────────────────────────────────────────────────
@@ -208,13 +216,20 @@ def ensure_spool_ready(home: Path, project: str) -> tuple[bool, str]:
     ``handoff ledger probe`` subcommand for a manual precheck.
     """
     d = state_dir(home, project)
+    # PID-scoped name (not a fixed ``.probe``): two processes racing this probe at the
+    # same moment (e.g. concurrent dump/spawn invocations right after the project enters
+    # ledger_shadow_projects) must never collide on the same filename — one process's
+    # `.unlink()` racing another's `.write_text()` on a SHARED name could make either
+    # side see a spurious ENOENT/short-lived-file and fail-closed for no real reason.
+    probe = d / f".probe.{os.getpid()}"
     try:
         d.mkdir(parents=True, exist_ok=True)
-        probe = d / ".probe"
         probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
     except OSError as e:
         return False, f"ledger-state not writable: {e}"
+    finally:
+        with contextlib.suppress(OSError):
+            probe.unlink()
     return True, "ok"
 
 
@@ -238,7 +253,8 @@ def is_spool_ready_cached(home: Path, project: str) -> bool:
     if not ok:
         print(
             f"⚠️  [ledger] {project}: readiness probe failed ({reason}) — shadow ledger "
-            "double-write disabled for this process (fail-closed, primary flow unaffected)."
+            "double-write disabled for this process (fail-closed, primary flow unaffected).",
+            file=sys.stderr,
         )
     _READY_CACHE[key] = ok
     return ok
@@ -262,6 +278,11 @@ def _append_line(home: Path, project: str, line: bytes, *, task: str, relpath: s
             os.close(fd)
     except OSError as e:
         _spool_record(home, project, task=task, relpath=relpath, err=str(e))
+        print(
+            f"⚠️  [ledger] {project}: append failed for {task} ({e}) — spooled, "
+            "primary flow unaffected.",
+            file=sys.stderr,
+        )
 
 
 def _count_lines(path: Path) -> int:
@@ -322,29 +343,56 @@ def record(
     this ONLY after their own write/unlink has already succeeded). ``ref is None`` is the
     universal no-op (feature off for this project, or this kind is explicitly out of 1a
     scope) — every facade in this module and the ``atomic.py`` chokepoints funnel through
-    here so that single check lives in exactly one place."""
+    here so that single check lives in exactly one place.
+
+    The whole body below (event construction, not just the final ``os.write``) is wrapped
+    in a fail-open boundary: this is an AUDIT channel bolted onto the primary write path
+    (design §3.1's "append 任何异常绝不阻断主流程"), so ANY exception here — not just the
+    ``OSError`` the append itself can raise — must degrade to the spool, never propagate
+    into the caller's real write. A caller-supplied field that turns out to not be
+    JSON-serializable (``json.dumps`` raising ``TypeError``) is the concrete case this
+    guards against."""
     if ref is None:
         return
-    if _secret_scan_redact(ref.kind, ref.writer, delete_reason):
-        delete_reason = "[redacted:secret-scan]"
-    relpath = _relpath(ref.home, path)
-    event = {
-        "schema": SCHEMA_VERSION,
-        "event_id": str(uuid.uuid4()),
-        "ts": _now_iso_us(),
-        "task": ref.task,
-        "kind": ref.kind,
-        "op": op,
-        "sidecar_relpath": relpath,
-        "content_hash": content_hash,
-        "payload_ptr": relpath,
-        "writer": ref.writer,
-        "pid": os.getpid(),
-        "source": "python",
-    }
-    if delete_reason is not None:
-        event["delete_reason"] = delete_reason
-    line = (json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        # Secret-scan hit ⇒ downgrade the WHOLE event to "relpath + hash only" (design
+        # §3.1: "命中拒记 payload") rather than redacting just the one matched field —
+        # redacting only e.g. ``delete_reason`` while leaving a credential-shaped
+        # ``kind``/``writer`` untouched would still persist the secret in plaintext.
+        if _secret_scan_redact(ref.kind, ref.writer, delete_reason):
+            kind = "[redacted:secret-scan]"
+            writer = "[redacted:secret-scan]"
+            if delete_reason is not None:
+                delete_reason = "[redacted:secret-scan]"
+        else:
+            kind = ref.kind
+            writer = ref.writer
+        relpath = _relpath(ref.home, path)
+        event = {
+            "schema": SCHEMA_VERSION,
+            "event_id": str(uuid.uuid4()),
+            "ts": _now_iso_us(),
+            "task": ref.task,
+            "kind": kind,
+            "op": op,
+            "sidecar_relpath": relpath,
+            "content_hash": content_hash,
+            "payload_ptr": relpath,
+            "writer": writer,
+            "pid": os.getpid(),
+            "source": ref.source,
+        }
+        if delete_reason is not None:
+            event["delete_reason"] = delete_reason
+        line = (json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    except Exception as e:  # the audit channel must never take the primary flow down with it
+        _spool_record(ref.home, ref.project, task=ref.task, relpath=_relpath(ref.home, path), err=f"event construction failed: {e!r}")
+        print(
+            f"⚠️  [ledger] {ref.project}: event construction failed for {ref.task} ({e!r}) — "
+            "spooled, primary flow unaffected.",
+            file=sys.stderr,
+        )
+        return
     _append_line(ref.home, ref.project, line, task=ref.task, relpath=relpath)
 
 
@@ -368,7 +416,21 @@ def ledger_unlink(path: Path, *, missing_ok: bool = True, ledger: LedgerWrite | 
     """``Path.unlink()`` + a delete tombstone. Only emits when the unlink ACTUALLY removed
     something (design's "committed-event" principle extended to deletes: record facts,
     not no-op cleanup attempts) — the common ``missing_ok=True`` idempotent-cleanup call
-    against an already-absent file emits nothing."""
+    against an already-absent file emits nothing.
+
+    ``ledger=None`` (feature off for this project, or a call site that migrated to this
+    facade for uniformity but deliberately opts the KIND out of 1a scope — e.g.
+    ``*.handoff.code-workspace``, see ``docs/ledger-writer-census.md`` §1.2) must be a
+    byte-identical no-op vs. the raw ``path.unlink(missing_ok=...)`` it replaced: no pre-
+    unlink content read, since that read exists ONLY to compute a tombstone hash nobody
+    will ever consume."""
+    if ledger is None:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
+        return
     pre_hash, unreadable_reason = _pre_unlink_snapshot(path)
     try:
         path.unlink()
@@ -382,8 +444,12 @@ def ledger_unlink(path: Path, *, missing_ok: bool = True, ledger: LedgerWrite | 
 
 
 def ledger_touch(path: Path, *, ledger: LedgerWrite | None = None) -> None:
-    """``Path.touch()`` + a create event (empty-content hash, matching ``atomic_create``)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """``Path.touch()`` + a create event (empty-content hash, matching ``atomic_create``).
+
+    Deliberately does NOT ``mkdir`` the parent — every migrated call site already had the
+    parent directory guaranteed to exist (either created earlier in the same call, or by
+    an explicit ``mkdir`` right before this call); the raw ``.touch()`` it replaced never
+    created a missing parent either, and this facade must not silently change that."""
     path.touch()
     record(ledger, path, op=OP_CREATE, content_hash=_EMPTY_HASH)
 
@@ -393,8 +459,10 @@ def ledger_write_text(
 ) -> None:
     """``Path.write_text()`` + an update event. Deliberately NOT ``atomic.write_with_fsync``
     — this preserves each call site's EXISTING (non-atomic) write semantics; only ledger
-    visibility is added (surgical: no unrelated behavior/durability change)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    visibility is added (surgical: no unrelated behavior/durability change). Also does NOT
+    ``mkdir`` the parent, for the same reason as :func:`ledger_touch` — every migrated call
+    site already guarantees the parent exists (its own explicit ``mkdir`` or an earlier
+    write into the same directory); the raw ``.write_text()`` it replaced never did either."""
     data = content.encode(encoding)
     path.write_text(content, encoding=encoding)
     record(ledger, path, op=OP_UPDATE, content_hash=content_hash16(data))
@@ -441,6 +509,7 @@ def replay(home: Path, project: str) -> tuple[dict[str, dict], bool]:
             "content_hash": event.get("content_hash"),
             "delete_reason": event.get("delete_reason"),
             "exists": op not in (OP_DELETE, OP_QUARANTINE),
+            "source": event.get("source"),
         }
     return state, torn_tail
 
@@ -530,6 +599,8 @@ def verify(home: Path, project: str, task: str) -> dict:
           "project": ..., "task": ..., "epoch": <int>,
           "torn_tail": bool, "spool_entries": <int for this task>,
           "spool_overflow": bool,
+          "manual_events": <int for this task — `handoff ledger append` count, informational
+                            only, never changes the state below (P2-7)>,
           "kinds": {
             "<kind>": {
               "state": "OK"|"DEGRADED"|"UNVERIFIABLE",
@@ -554,6 +625,14 @@ def verify(home: Path, project: str, task: str) -> dict:
                     if json.loads(raw_line).get("task") == task:
                         spool_entries_for_task += 1
     overflow = overflow_marker_path(home, project).exists()
+
+    # Visibility only (P2-7: `handoff ledger append` is a deliberate manual operator
+    # action, gated the same as the automatic double-write, but forced to
+    # ``source: "cli-manual"`` — see the CLI handler). Counted here so a reviewer can SEE
+    # that a task's ledger state includes hand-forged events; it does NOT change the
+    # OK/DEGRADED/UNVERIFIABLE determination below (those still fold every event, manual
+    # or not, the same way — a manual append remains fully auditable on-disk history).
+    manual_events = sum(1 for e in ledger_for_task.values() if e.get("source") == "cli-manual")
 
     kinds_seen = {e["kind"] for e in ledger_for_task.values() if e.get("kind")}
     kinds_seen |= {k for k, _ in actual.values()}
@@ -621,6 +700,7 @@ def verify(home: Path, project: str, task: str) -> dict:
         "torn_tail": torn_tail,
         "spool_entries": spool_entries_for_task,
         "spool_overflow": overflow,
+        "manual_events": manual_events,
         "kinds": report_kinds,
     }
 
@@ -689,9 +769,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "append":
-        # Explicit operator action — always emits (bypasses ``ledger_shadow_projects``,
-        # which gates the AUTOMATIC facade double-write, not a deliberate manual append).
-        ref = LedgerWrite(home=home, project=args.project, task=args.task, kind=args.kind, writer="cli-manual")
+        # Explicit operator action, but gated by the SAME switch as the automatic facade
+        # double-write (design P2-7 fix): without this, any session on the box could
+        # forge an arbitrary event for a project that never opted into the shadow ledger
+        # and flip `verify`'s three-state report. Forced `source="cli-manual"` (never
+        # "python", which is reserved for the real facade chokepoints) so `verify` can
+        # surface a manual-event count for reviewer visibility (see `manual_events`).
+        cfg = _config.load(home)
+        if not cfg.ledger_enabled_for(args.project):
+            print(
+                f"refused: project {args.project!r} is not in ledger_shadow_projects "
+                "(`handoff ledger append` is gated by the same switch as the automatic "
+                "double-write)",
+                file=sys.stderr,
+            )
+            return 1
+        ref = LedgerWrite(
+            home=home,
+            project=args.project,
+            task=args.task,
+            kind=args.kind,
+            writer="cli-manual",
+            source="cli-manual",
+        )
         record(ref, home / args.relpath, op=args.op, content_hash=args.content_hash)
         print(f"appended {args.op} {args.kind} {args.relpath}")
         return 0

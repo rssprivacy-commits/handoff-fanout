@@ -31,7 +31,7 @@ task-id 无关——task-id 是 relpath 的变量部分，不是 kind 的一部�
 | kind | relpath 模式 | create/update 写者 | delete 写者 | 1a 判定 |
 |---|---|---|---|---|
 | `queue.md` | `queue/<task>.md` | dump.py（`atomic_replace`，含 batch sub-task / fan-in 复用同 kind） | （从不删） | **covered** |
-| `queue.uri` | `queue/<task>.uri` | dump.py, spawn.py（`atomic_replace`） | dump.py, spawn.py（`ledger_unlink`） | **covered** |
+| `queue.uri` | `queue/<task>.uri` | dump.py, spawn.py（`atomic_replace`） | dump.py, spawn.py（`ledger_unlink`） | **UNVERIFIABLE**（实施期修正：launcher `install/auto-continue.sh` `mv "$URI_FILE" "$LAUNCHED_FILE"` 消费该文件、且失败/重试路径 `mv "$LAUNCHED_FILE" "$URI_FILE"` 会写回——python facade 覆盖 create/update/delete 三侧，但 launcher 的 mv 既读又写同一 relpath，是第四个不受 python facade 管辖的写者，故整个 kind 恒 UNVERIFIABLE，混合所有权同 `queue.heartbeat`） |
 | `queue.singlepane` | `queue/<task>.singlepane` | dump.py（`write_text`→`ledger_write_text`）, spawn.py（`atomic_replace`） | dump.py, spawn.py（`ledger_unlink`） | **covered** |
 | `queue.done` | `queue/<task>.done` | dump.py（`touch`→`ledger_touch`） | （从不删；终态） | **covered** |
 | `queue.BLOCKED.md` | `queue/<task>.BLOCKED.md` | dump.py（2 处 `write_text`→`ledger_write_text`：`write_active_dump` blocked 分支 + `_write_worktree_block`） | dump.py（2 处 `ledger_unlink`：active-supersede + `_write_worktree_block`） | **covered** |
@@ -56,9 +56,12 @@ task-id 无关——task-id 是 relpath 的变量部分，不是 kind 的一部�
 **实施期修正说明**：上述 4 个 kind（`batch.sub.env`/`batch.fanin_env`/`batch.corrupted`/`batch.fanin_triggered`）在初版普查（§3 自证 diff）时已被 grep 捕获到调用点（`write_role_env`/`load_manifest`/`atomic_create` 均在最初的 `atomic_replace|write_with_fsync|atomic_create` 全量列表里），但写 kind 枚举表时遗漏——这是「grep 捕获了调用点 ≠ 分类学已完整归类」的真实教训：自证 diff 只保证「没漏调用点」，不保证「每个调用点都归对了 kind」。实现阶段逐个 call site 过一遍时补上，未影响 unlink/write_text/touch 的 16+9 计数（这 4 个都是 create/update 侧，走既有 atomic.py chokepoint，不占 unlink/write_text 迁移清单名额）。
 
 **「混合所有权 kind」= `queue.heartbeat` / `batch.sub.heartbeat` / `ack.spawned` / `ack.submitted` /
-`launched`**：delete 侧被 dump.py 的 in-scope facade 覆盖，但 create 侧的可能写者里有一个
-out-of-band/1b 写者——按 AC-1 规则，只要一个 kind 存在**任一** uncovered 可能写者，整个 kind 恒
-`UNVERIFIABLE`（不猜 provenance；不因为「delete 侧我们能看见」就升级为 OK/DEGRADED）。
+`launched` / `queue.uri`**：前五者 delete 侧被 dump.py 的 in-scope facade 覆盖，但 create 侧的
+可能写者里有一个 out-of-band/1b 写者；`queue.uri` 是另一种混合形态——create/update/delete 三侧
+全被 python facade 覆盖，但 launcher（`install/auto-continue.sh`，out-of-band bash）在 dispatch
+时 `mv` 走它、在 defer/retry 路径又 `mv` 回来，是第四个不受 python 管辖、且会**改写 relpath 本身**
+的写者——按 AC-1 规则，只要一个 kind 存在**任一** uncovered 可能写者，整个 kind 恒
+`UNVERIFIABLE`（不猜 provenance；不因为「python 侧三态都能看见」就升级为 OK/DEGRADED）。
 
 ### 1.2 显式排除（不进 1a 账本，理由记录 — 不是遗漏，是 scope 决策）
 
@@ -169,9 +172,10 @@ facade 迁移对象），只在 §1.1 表里作为 out-of-band/uncovered 判据�
 ## 7. 1a 对真实 task 的诚实预期（复述 AC-1，防止误读为「全绿」）
 
 一次真实 dump/spawn（`handoff dump` / `handoff spawn`）产生的 task，`handoff ledger verify` 的
-诚实结果 = **`queue.md` / `queue.uri` / `queue.singlepane` / `ack.worktree`（worktree 模式）/
+诚实结果 = **`queue.md` / `queue.singlepane` / `ack.worktree`（worktree 模式）/
 `ack.queued` / `ack.singlepane_busy`（仅 busy 场景）/ `ack.old_ready`（仅 retro 场景）/
-`queue.done` / `queue.BLOCKED.md` 判 `OK`**；**`queue.heartbeat` / `ack.spawned` /
-`ack.submitted` / `launched` 判 `UNVERIFIABLE`**（launcher/AI-session 写的部分）。**不承诺全
+`queue.done` / `queue.BLOCKED.md` 判 `OK`**；**`queue.uri` / `queue.heartbeat` / `ack.spawned` /
+`ack.submitted` / `launched` 判 `UNVERIFIABLE`**（`queue.uri` 因 launcher `mv` 消费/写回同一
+relpath 而混合所有权，见 §1.1；其余四个是 launcher/AI-session 写的部分）。**不承诺全
 kind OK** —— 若某次真实测出现全 kind OK（没有任何 UNVERIFIABLE），那本身是可疑信号（意味着这次
 task 从未触达任何混合所有权 kind，需要在报告里说明为什么，而不是当成更好的结果）。
