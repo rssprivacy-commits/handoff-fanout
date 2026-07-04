@@ -414,7 +414,7 @@ def _log_context_resolved(task: str, project: str, workspace: Path, via: str) ->
     )
 
 
-def _cwd_matches_known_other_project(project: str, home: Path) -> str | None:
+def _cwd_matches_known_other_project(project: str, home: Path) -> tuple[str, Path] | None:
     """R6 (post THIRD external-audit round — workflows deep-review, two
     independent convergences on this exact low-risk addition): a purely
     READ-ONLY cross-check for the ``own``-bucket branch of
@@ -452,15 +452,28 @@ def _cwd_matches_known_other_project(project: str, home: Path) -> str | None:
     suspicious found" result as a genuine non-match) — the caller falls back
     to its existing plain INFO log, never the escalated WARN, which is the
     correct read: an unreadable cwd carries no evidence either way.
+
+    R8 (post cross-vendor audit — codex, final consolidated pre-merge round-up
+    review): returns the already-resolved ``cwd`` alongside the matched
+    project name on a hit, instead of just the name. The one caller
+    (:func:`load_task_context`'s ``own``-bucket branch) previously took only
+    the name back and then called ``Path.cwd()`` a SECOND time itself to
+    render the WARN message — a narrow but real TOCTOU window (if the cwd
+    became unreachable between this function's own guarded call and the
+    caller's unguarded one, that second, unprotected call would raise and
+    crash a purely observational WARN branch). Returning the value we already
+    successfully obtained removes the second syscall entirely rather than
+    merely wrapping it in another try/except.
     """
     try:
-        cwd_name = Path.cwd().name
+        cwd = Path.cwd()
     except OSError:
         return None
+    cwd_name = cwd.name
     if cwd_name == project:
         return None
     if cwd_name in _candidate_projects(home):
-        return cwd_name
+        return cwd_name, cwd
     return None
 
 
@@ -698,8 +711,8 @@ def load_task_context(task: str) -> tuple[str, Path] | None:
         return None
     if len(own) == 1:
         project, rec = own[0]
-        other_project = _cwd_matches_known_other_project(project, home)
-        if other_project is not None:
+        other_project_match = _cwd_matches_known_other_project(project, home)
+        if other_project_match is not None:
             # R6: cwd itself looks like an already-known DIFFERENT project, yet
             # the session-confirmed cache is routing here anyway — escalate the
             # normally-INFO observability line to a loud WARN so it's not just
@@ -708,9 +721,14 @@ def load_task_context(task: str) -> tuple[str, Path] | None:
             # ``_cwd_matches_known_other_project``'s docstring for why this
             # narrower condition (not a plain cwd-vs-cached-project mismatch)
             # was chosen.
+            # R8: reuse the cwd already resolved (and OSError-guarded) inside
+            # ``_cwd_matches_known_other_project`` instead of calling
+            # ``Path.cwd()`` again here — a second, unguarded call would
+            # reopen the narrow TOCTOU window R7 closed on the first call.
+            other_project, other_cwd = other_project_match
             sys.stderr.write(
                 f"WARN task-context-cross-project-own-hit: task {task!r} cwd "
-                f"{Path.cwd()} basename matches an existing OTHER project "
+                f"{other_cwd} basename matches an existing OTHER project "
                 f"{other_project!r}, but the session-confirmed context cache "
                 f"routed this call to project={project} workspace={rec['workspace']} "
                 "— routing UNCHANGED (still using the cached resolution); if "
