@@ -47,6 +47,21 @@ def handoff_home(tmp_path, monkeypatch):
     monkeypatch.delenv("HANDOFF_RETRO_MANDATE", raising=False)
     monkeypatch.delenv("HANDOFF_SAFE_COMMIT_LOCK", raising=False)
     monkeypatch.delenv("HANDOFF_SAFE_COMMIT_BYPASS", raising=False)
+    # v5 (R5 external audit, Finding 3.3d): this whole module's "session-
+    # inconclusive" (unknown-bucket) tests rely on CLAUDE_CODE_SESSION_ID being
+    # ABSENT unless a test explicitly monkeypatch.setenv's it. That is NOT a safe
+    # assumption about the ambient pytest environment — this very test suite is
+    # routinely run from INSIDE a real Claude Code session (this repo's own dev
+    # loop does exactly that), which DOES set a real CLAUDE_CODE_SESSION_ID in the
+    # subprocess env `pytest` inherits. Without this explicit delenv, every test
+    # in this module that doesn't set its own session id would silently exercise
+    # the "own" bucket instead of the documented "unknown" bucket whenever run
+    # that way — by coincidence none of the current TTL values made that swap
+    # visible as a test failure, but it made the tests' own documentation (and
+    # intent) false in exactly the conditions under which they are often run.
+    # Explicitly clearing it here makes "unknown bucket" tests deterministic
+    # regardless of the ambient environment they happen to run in.
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     return home
 
 
@@ -248,13 +263,18 @@ def test_load_task_context_expired_past_ttl_returns_none(handoff_home, workspace
 
 
 def test_load_task_context_just_under_ttl_is_used(handoff_home, workspace):
-    # v4: this test has NO real CLAUDE_CODE_SESSION_ID set (pytest env), so it
-    # exercises the "unknown" (session-inconclusive) bucket exclusively — the same
-    # bucket every other test in this module without an explicit session-id
-    # monkeypatch exercises. That bucket's TTL is the SHORT
-    # TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS (see load_task_context's v4 docstring),
-    # not the workday-long TASK_CONTEXT_TTL_SECONDS a session-CONFIRMED match gets
-    # (covered separately below by the session-scoped tests).
+    # v4/v5: this test relies on the `handoff_home` fixture's explicit
+    # `monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", ...)` (NOT on the var merely
+    # happening to be absent from the ambient environment `pytest` runs in — that
+    # is NOT reliably true; this suite is often run from inside a real Claude Code
+    # session, which DOES set it — see the fixture's v5 comment, Finding 3.3d of
+    # the R5 external audit), so it deterministically exercises the "unknown"
+    # (session-inconclusive) bucket exclusively — the same bucket every other test
+    # in this module without an explicit session-id monkeypatch exercises. That
+    # bucket's TTL is the SHORT TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS (see
+    # load_task_context's v4 docstring), not TASK_CONTEXT_TTL_SECONDS (the
+    # session-CONFIRMED "own" bucket's TTL — covered separately below by the
+    # session-scoped tests).
     path = handoff_precheck._task_context_path(PROJECT, TASK)
     path.parent.mkdir(parents=True, exist_ok=True)
     fresh_ts = (
@@ -406,10 +426,10 @@ def test_load_task_context_unknown_session_past_unconfirmed_ttl_expires_quickly(
     handoff_home, workspace, capsys
 ):
     """The residual (session-inconclusive) path's window is now bounded by the
-    much shorter TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS, not the 24h
-    TASK_CONTEXT_TTL_SECONDS a session-confirmed match would get — a cache that
-    would have been well within the old 24h TTL is now correctly treated as
-    expired once it's past the short unconfirmed window."""
+    much shorter TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS, not the (session-confirmed
+    "own" bucket's) TASK_CONTEXT_TTL_SECONDS — a cache that would have been well
+    within the "own" bucket's TTL is now correctly treated as expired once it's
+    past the short unconfirmed window."""
     path = handoff_precheck._task_context_path(PROJECT, TASK)
     path.parent.mkdir(parents=True, exist_ok=True)
     past_unconfirmed_ttl_ts = (
@@ -428,6 +448,200 @@ def test_load_task_context_unknown_session_past_unconfirmed_ttl_expires_quickly(
     )
     assert handoff_precheck.load_task_context(TASK) is None
     assert "task-context-expired" in capsys.readouterr().err
+
+
+# ─── v5 (R5 external audit — cross-vendor + workflows deep-audit, RED on v4):
+# Finding 1 "same-session cross-project time-stagger" fix + Finding 2/3 hardening
+# and coverage-gap tests ───────────────────────────────────────────────────────
+
+
+def test_load_task_context_own_session_stale_past_new_ttl_falls_back_not_misrouted(
+    handoff_home, tmp_path, monkeypatch, capsys
+):
+    """THE R5 regression case (Finding 1, cross-vendor + workflows audit,
+    audited-real repro: ``landed_on_a=True, landed_on_b=False``): a REAL, matching
+    CLAUDE_CODE_SESSION_ID no longer buys an unbounded (formerly 24h / "spans a
+    workday") trust window — see TASK_CONTEXT_TTL_SECONDS's v5 comment for why
+    "same session" never implied "same project intent forever" (a coordinator
+    session legitimately juggling several projects, this engine's own primary
+    operator pattern, can pivot to a brand-new one it has NEVER touched before at
+    any moment, with zero observable trace beforehand — there is no signal at
+    call time that can prove otherwise, only elapsed time can bound the risk).
+    This cache age (just past the NEW, tightened TASK_CONTEXT_TTL_SECONDS) would
+    have been silently trusted and misrouted under v4's 24h TTL; v5 correctly
+    expires it, so `project-cli-b` (a brand-new project that has never run
+    `precheck`) is never silently routed into `project-cli-a`'s cache."""
+    ws_a = tmp_path / "ws-time-own-a"
+    ws_a.mkdir()
+    shared_task = "own-time-staggered-slug"
+    session = "session-coordinator"
+
+    path = handoff_precheck._task_context_path("project-time-own-a", shared_task)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stale_ts = (
+        datetime.now(UTC) - timedelta(seconds=handoff_precheck.TASK_CONTEXT_TTL_SECONDS + 60)
+    ).isoformat(timespec="seconds")
+    path.write_text(
+        json.dumps(
+            {
+                "task": shared_task,
+                "project": "project-time-own-a",
+                "workspace": str(ws_a),
+                "written_at": stale_ts,
+                "session_id": session,
+                "session_id_kind": "claude-uuid",
+            }
+        )
+    )
+
+    # SAME real session id, cwd now switched to project-cli-b (never ran
+    # precheck), omitted --project/--workspace, same task slug.
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
+    assert handoff_precheck.load_task_context(shared_task) is None
+    assert "task-context-expired" in capsys.readouterr().err
+
+
+def test_audit_run_own_session_time_staggered_stale_falls_back_to_cwd_default(
+    handoff_home, tmp_path, monkeypatch
+):
+    """End-to-end (real CLI entry point) proof of the Finding 1 fix, modeled on
+    ``test_audit_run_time_staggered_foreign_session_falls_back_to_cwd_default``'s
+    style: the SAME real session's cache for `project-cli-a`, once past the new
+    tightened TTL, must NOT silently route a later `audit-run` for a brand-new
+    `project-cli-b` (never ran precheck, omitted --project/--workspace, SAME task
+    slug) into A's workspace — it must land on B's own safe cwd-default."""
+    session = "session-coordinator-cli"
+    ws_a = tmp_path / "ws-cli-own-a"
+    ws_a.mkdir()
+    shared_task = "own-cli-time-staggered"
+
+    path = handoff_precheck._task_context_path("project-cli-own-a", shared_task)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stale_ts = (
+        datetime.now(UTC) - timedelta(seconds=handoff_precheck.TASK_CONTEXT_TTL_SECONDS + 60)
+    ).isoformat(timespec="seconds")
+    path.write_text(
+        json.dumps(
+            {
+                "task": shared_task,
+                "project": "project-cli-own-a",
+                "workspace": str(ws_a),
+                "written_at": stale_ts,
+                "session_id": session,
+                "session_id_kind": "claude-uuid",
+            }
+        )
+    )
+
+    caller_cwd = tmp_path / "caller-cwd-own-b"
+    caller_cwd.mkdir()
+    monkeypatch.chdir(caller_cwd)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
+    ffile = _findings_file(tmp_path, "0" * 40, fid="Fowntimestagger")
+    rc = codex_audit.main_audit_run(
+        ["--task", shared_task, "--run-index", "1", "--findings-file", str(ffile)]
+    )
+    assert rc == 0
+    # landed on B's own cwd-default project — NEVER project-cli-own-a.
+    assert codex_audit.findings_path(caller_cwd.name, shared_task, 1).exists()
+    assert not codex_audit.findings_path("project-cli-own-a", shared_task, 1).exists()
+
+
+def test_load_task_context_writer_real_reader_degraded_resolves_via_unknown_bucket(
+    handoff_home, workspace, monkeypatch
+):
+    """Finding 2 (R5 external audit): the WRITER had a real CLAUDE_CODE_SESSION_ID,
+    but the READER cannot observe its own (e.g. a subprocess/wrapper that didn't
+    inherit the env var, or a caller that explicitly cleared it) — ``both_real``
+    degrades to False even though the writer genuinely was a real session, so the
+    record falls into the "unknown" (session-inconclusive) bucket instead of
+    "own". This is the CORRECT, conservative outcome — a reader that cannot prove
+    sameness must not claim the "own" bucket's TTL — bounded by the short
+    TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS like any other session-inconclusive
+    match. Prior rounds had ZERO coverage of this specific asymmetric branch
+    (independently verified via a probe script per the R5 audit); this locks the
+    existing, already-safe behavior in as a regression test. No further code
+    hardening is warranted beyond this: the reader has no way to prove identity it
+    cannot observe, and the existing degrade-to-"unknown" path already applies the
+    conservative short TTL, which is the correct response to that information
+    asymmetry."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-writer-real")
+    handoff_precheck.write_task_context(TASK, PROJECT, workspace)
+    raw = json.loads(handoff_precheck._task_context_path(PROJECT, TASK).read_text())
+    assert raw["session_id_kind"] == "claude-uuid"  # writer really was real
+
+    # Reader degrades: no real session id observable at read time.
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    assert handoff_precheck.load_task_context(TASK) == (PROJECT, workspace)
+
+
+def test_load_task_context_logs_slug_heuristic_via_tag_on_unknown_bucket_hit(
+    handoff_home, workspace, capsys
+):
+    """Test-coverage gap (Finding 3.3a): :func:`_log_context_resolved`'s
+    ``via="slug-heuristic"`` tag (the unknown/session-inconclusive resolution
+    path) had never been asserted by any test — only ``via="session"`` (the
+    own-bucket path, see
+    ``test_load_task_context_own_session_confirmed_and_trusted_full_ttl``) was
+    covered. Both observability tags must actually appear on the stderr line the
+    v4 fix made unconditional."""
+    handoff_precheck.write_task_context(TASK, PROJECT, workspace)
+    assert handoff_precheck.load_task_context(TASK) == (PROJECT, workspace)
+    err = capsys.readouterr().err
+    assert "task-context-resolved" in err
+    assert "via=slug-heuristic" in err
+
+
+def test_load_task_context_own_bucket_wins_over_coexisting_unknown_bucket_match(
+    handoff_home, tmp_path, monkeypatch
+):
+    """Test-coverage gap (Finding 3.3b): the same task slug can simultaneously
+    have an own-bucket match (session-confirmed) in one project AND an
+    unknown-bucket match (session-inconclusive) in a different project. The
+    own-bucket match must win outright — a confirmed-own match is not
+    "ambiguous" just because an unrelated, unconfirmed candidate also exists for
+    the same slug (this was already the documented/coded behavior; there was no
+    test proving it)."""
+    ws_own = tmp_path / "ws-mixed-own"
+    ws_own.mkdir()
+    ws_unknown = tmp_path / "ws-mixed-unknown"
+    ws_unknown.mkdir()
+    shared_task = "mixed-bucket-slug"
+
+    # unknown-bucket candidate: written with NO real session id.
+    handoff_precheck.write_task_context(shared_task, "mixed-project-unknown", ws_unknown)
+
+    # own-bucket candidate: written AND read by the same real session.
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-mixed")
+    handoff_precheck.write_task_context(shared_task, "mixed-project-own", ws_own)
+
+    assert handoff_precheck.load_task_context(shared_task) == ("mixed-project-own", ws_own)
+
+
+def test_warn_context_expired_distinguishes_negative_age_from_genuine_staleness(
+    handoff_home, workspace, capsys
+):
+    """Finding 3.2: a NEGATIVE age_seconds (written_at in the future — clock skew
+    or a corrupt timestamp) must be excluded exactly like a genuinely stale
+    record, but the wording must not claim the record is merely "old" (the prior
+    message printed a confusing ``-2.00h old`` for this case)."""
+    path = handoff_precheck._task_context_path(PROJECT, TASK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    future_ts = (datetime.now(UTC) + timedelta(hours=2)).isoformat(timespec="seconds")
+    path.write_text(
+        json.dumps(
+            {
+                "task": TASK,
+                "project": PROJECT,
+                "workspace": str(workspace),
+                "written_at": future_ts,
+            }
+        )
+    )
+    assert handoff_precheck.load_task_context(TASK) is None
+    err = capsys.readouterr().err
+    assert "task-context-anomalous-timestamp" in err
+    assert "task-context-expired" not in err
 
 
 def test_cross_project_same_task_slug_does_not_clobber(handoff_home, tmp_path, capsys):
