@@ -36,6 +36,7 @@ from handoff_fanout import atomic, retro_gate, templates
 from handoff_fanout import config as _config
 from handoff_fanout import ledger as _ledger
 from handoff_fanout import memory_baseline as _memory_baseline
+from handoff_fanout import model_actuator as _model_actuator
 from handoff_fanout import spawn_nonce as _spawn_nonce
 from handoff_fanout import spawner_focus as _spawner_focus
 from handoff_fanout import worktree as _worktree
@@ -2658,6 +2659,18 @@ def main(argv: list[str] | None = None, *, suppress_spawn_artifacts: bool = Fals
         and args.status == "active"
     ):
         retro_evidence_path = Path(args.retro_evidence).resolve()
+
+    # model actuator (spawn-model-actuator-spec): a terminal close (done/blocked) ends the
+    # task, so restore/clear any difficulty-tier model this actuator injected for the project
+    # — otherwise a later manual owner open (or the next dispatch) inherits last dispatch's
+    # tier. Marker-driven + idempotent: a project the actuator never injected into, or an
+    # owner-set model it never overwrote, is left byte-untouched. Best-effort — a cleanup must
+    # never fail a closeout. Placed AFTER the gates so a gate-rejected terminal dump (which is
+    # not really closing) doesn't prematurely clear. ACTIVE dumps (auto-continue legs) are
+    # intentionally NOT cleared, so a multi-leg task keeps its tier across continuations.
+    if args.status in ("done", "blocked"):
+        with contextlib.suppress(Exception):
+            _model_actuator.clear_model(cfg, project)
 
     # Singlepane concurrency hard-gate (design §5.4): for an ACTIVE worker spawn into a
     # ``worker_isolation == "singlepane"`` project, hold the project spawn lock across the

@@ -60,6 +60,7 @@ from handoff_fanout import atomic
 from handoff_fanout import config as _config
 from handoff_fanout import ledger as _ledger
 from handoff_fanout import memory_baseline as _memory_baseline
+from handoff_fanout import model_actuator as _model_actuator
 from handoff_fanout import spawn_nonce as _spawn_nonce
 from handoff_fanout import spawner_focus as _spawner_focus
 from handoff_fanout import succession_authority as _authority
@@ -684,6 +685,7 @@ def run_spawn(
     spawner_focus_path: str | None = None,
     self_task: str | None = None,
     origin: str = _spawner_focus.ORIGIN_COORDINATOR,
+    model: str | None = None,
 ) -> int:
     """Orchestrate one fresh spawn. Returns ``0`` on success, ``2`` fail-closed (never raises for a
     semantic error; never returns the retro RETRY code 4).
@@ -699,6 +701,12 @@ def run_spawn(
         return EXIT_FAIL_CLOSED
     if not _SLUG_RE.match(task) or len(task) > 60:
         _err(f"task-id must be kebab-case (a-z 0-9 -), ≤60: {task!r}")
+        return EXIT_FAIL_CLOSED
+    # model actuator: an explicit --model must be a plausibly well-formed id — a garbled
+    # value would silently write a non-resolvable model into settings.local.json (禁止静默
+    # 降级: reject loudly so the dispatcher fixes it rather than a worker limping on default).
+    if model is not None and not _model_actuator.is_valid_model(model):
+        _err(f"--model must be a valid model id (A-Z a-z 0-9 . _ - [ ]), ≤64: {model!r}")
         return EXIT_FAIL_CLOSED
     if (brief is None) == (prompt is None):
         _err("provide EXACTLY ONE of --brief or --prompt")
@@ -871,6 +879,37 @@ def run_spawn(
                 reason="spawn:anchor-unresolved",
             )
 
+    # model actuator (spawn-model-actuator-spec): make EVERY dispatch deterministic about the
+    # worker's model, written into <src>/.claude/settings.local.json BEFORE the isolation
+    # dispatch publishes the .uri so the worker reads it the moment it opens. A worktree worker
+    # reaches the SAME file through its .claude symlink into <src>, so writing <src> covers both
+    # isolation modes.
+    #  • --model X → inject X (marker carries the owner baseline forward so a closeout restores it).
+    #    FAIL-CLOSED on failure (禁止静默降级): a disk error / corrupt settings must NOT silently run
+    #    the wrong (lower) tier — refuse the dispatch loudly and roll back any partial marker.
+    #  • no --model → clear any tier a PRIOR dispatch left (marker-driven: an owner-set model this
+    #    actuator never injected has NO marker → no-op → byte-untouched). This self-heals a leak
+    #    from a worker whose window was auto-closed / crashed without a terminal dump/discharge —
+    #    the NEXT dispatch cleans it here, so a default-tier worker never inherits a stale tier.
+    if model is not None:
+        try:
+            _model_actuator.inject_model(cfg, project, src, model)
+        except (OSError, ValueError, atomic.LockAcquisitionError) as e:
+            # LockAcquisitionError (a RuntimeError subclass — NOT OSError/ValueError) must be
+            # caught here too, else an actuator-lock timeout would bubble a raw traceback instead
+            # of the clean fail-closed path (dual-brain R3).
+            _err(
+                f"--model {model!r} could not be applied ({e}); refusing to dispatch on the "
+                "wrong model rather than silently downgrade the tier (禁止静默降级) — fix the "
+                "workspace settings / disk state and retry"
+            )
+            with contextlib.suppress(Exception):
+                _model_actuator.clear_model(cfg, project)  # roll back any partial marker
+            return EXIT_FAIL_CLOSED
+    else:
+        with contextlib.suppress(Exception):
+            _model_actuator.clear_model(cfg, project)  # marker-driven leak cleanup (no-op if none)
+
     common = dict(
         cfg=cfg,
         project=project,
@@ -889,6 +928,14 @@ def run_spawn(
         rc = _spawn_worktree(**common)
     else:
         rc = _spawn_singlepane(**common)
+    # Roll back the model injection if the publish failed — a stale injected model must not
+    # linger in settings.local.json for the next dispatch (or a manual owner open) to inherit.
+    # clear_model is marker-driven, so it restores an owner's prior value / removes only what
+    # we added (never touches an owner model we never injected over). suppress(Exception): a
+    # best-effort rollback must never shadow the dispatch's own return with a cleanup error.
+    if model is not None and rc != EXIT_OK:
+        with contextlib.suppress(Exception):
+            _model_actuator.clear_model(cfg, project)
     # Step2 契约 A (G3): a succession spawn IS a coordinator dispatch — record the
     # dispatch-time memory snapshot baseline its own future relay compares against.
     # AFTER the publish succeeded so a failed/rolled-back intent never leaves a
@@ -943,6 +990,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "Validated + fail-open (an invalid value is dropped; the worker still spawns).",
     )
     p.add_argument(
+        "--model",
+        default=None,
+        help="model-difficulty-ladder actuator: the model id to run this window on "
+        "(e.g. claude-fable-5 / claude-opus-4-8 / claude-haiku-4-5). Merge-written into "
+        "the project's .claude/settings.local.json before the window opens; cleared/restored "
+        "at task closeout. Omit to inherit the global default (~/.claude/settings.json). The "
+        "DISPATCHER picks the tier per the model-difficulty-ladder rule (quota-conservative: "
+        "frontier→Fable only on the rule's narrow triggers).",
+    )
+    p.add_argument(
         "--succession-token",
         default=None,
         dest="succession_token",
@@ -990,6 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
         spawner_focus_path=args.spawner_focus_path,
         self_task=args.self_task,
         origin=args.origin,
+        model=args.model,
     )
 
 

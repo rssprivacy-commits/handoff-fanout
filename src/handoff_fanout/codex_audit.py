@@ -34,6 +34,7 @@ now consolidated into that document.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -49,6 +50,7 @@ from handoff_fanout import config as _config
 from handoff_fanout import handoff_precheck as _pc
 from handoff_fanout import ledger as _ledger
 from handoff_fanout import memory_baseline as _memory_baseline
+from handoff_fanout import model_actuator as _model_actuator
 from handoff_fanout import succession_authority as _authority
 from handoff_fanout import worktree as _worktree
 
@@ -3176,6 +3178,15 @@ def main_audit_discharge(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"ERR-FATAL audit-discharge-invalid: {e}\n")
         return 1
     sys.stdout.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+    # model actuator (spawn-model-actuator-spec): discharging a worker window IS its task's
+    # terminal moment — the coordinator does this (not a bare `handoff dump`), so it is the
+    # PRIMARY closeout path for a model-actuated worker. Restore/clear any tier model this
+    # actuator injected for the project so a later manual owner open (or the next dispatch)
+    # doesn't inherit it. Marker-driven + idempotent + best-effort (an owner-set model the
+    # actuator never overwrote is left untouched; a cleanup failure never fails the discharge).
+    with contextlib.suppress(Exception):
+        _model_actuator.clear_model(_config.load(), project)
 
     # The signal is now written and reported. Default (no --and-close) stops here =
     # byte-identical pure producer (backward compatible). With --and-close, best-effort +
