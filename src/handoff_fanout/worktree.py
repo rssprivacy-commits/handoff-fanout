@@ -36,7 +36,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from handoff_fanout import config as _config
+from handoff_fanout import ledger as _ledger
 from handoff_fanout import spawn_nonce as _spawn_nonce
+
+# ─── HF-v2 Phase 1b event ledger (additive shadow observer, C0 boundary) ────────
+#
+# ``docs/ledger-writer-census.md`` §1.1a — GC reclaim's bare ``.unlink()`` of the
+# ``ack/<task>.worktree`` sidecar was the census's ``ack.worktree`` uncovered-writer
+# finding. Mirrors dump.py's own ``_lref`` (same signature/semantics).
+
+
+def _lref(cfg: _config.Config, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
+    if not cfg.ledger_enabled_for(project):
+        return None
+    if not _ledger.is_spool_ready_cached(cfg.home, project):
+        return None
+    return _ledger.LedgerWrite(home=cfg.home, project=project, task=task, kind=kind, writer="worktree.py")
 
 # A worktree whose ``queue/<task>.heartbeat`` was touched within this window is
 # treated as a LIVE session — GC never reclaims it out from under a running tab.
@@ -1384,7 +1399,7 @@ def gc(cfg: _config.Config, project: str | None, *, execute: bool) -> int:
                     if rec["branch"] and rec["branch_published"]:
                         _git(["branch", "-d", rec["branch"]], rec["source"])
                         _git(["worktree", "prune"], rec["source"])
-                    rec["sidecar"].unlink(missing_ok=True)
+                    _ledger.ledger_unlink(rec["sidecar"], ledger=_lref(cfg, proj, task, "ack.worktree"))
                 print(
                     f"  {'rm' if execute else 'would rm'} {proj}/{task}: stale sidecar (worktree gone)"
                 )
@@ -1407,7 +1422,7 @@ def gc(cfg: _config.Config, project: str | None, *, execute: bool) -> int:
             )
             print(f"  {'rm' if removed else 'retain'} {proj}/{task}: {reason}")
             if removed:
-                rec["sidecar"].unlink(missing_ok=True)
+                _ledger.ledger_unlink(rec["sidecar"], ledger=_lref(cfg, proj, task, "ack.worktree"))
                 reclaimed += 1
         src = cfg.workspace_root / proj
         if execute and src.exists():

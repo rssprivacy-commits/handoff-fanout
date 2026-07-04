@@ -55,6 +55,23 @@ from pathlib import Path
 
 from handoff_fanout import atomic, dump, templates
 from handoff_fanout import config as _config
+from handoff_fanout import ledger as _ledger
+
+# ─── HF-v2 Phase 1b event ledger (additive shadow observer, C0 boundary) ────────
+#
+# ``docs/ledger-writer-census.md`` §1.1a is the authoritative kind table for watchdog.py's
+# call sites. Mirrors dump.py's own ``_lref`` (same signature/semantics) — kept a separate
+# copy per module so each facade call site stays a one-line addition with an explicit
+# ``writer`` tag, not shared mutable state.
+
+
+def _lref(cfg: _config.Config, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
+    if not cfg.ledger_enabled_for(project):
+        return None
+    if not _ledger.is_spool_ready_cached(cfg.home, project):
+        return None
+    return _ledger.LedgerWrite(home=cfg.home, project=project, task=task, kind=kind, writer="watchdog.py")
+
 
 LOCK_STALE_SECONDS = 1800  # 30 min — a prior watchdog still running past this is wedged
 HEARTBEAT_STALE_SECONDS = 180  # 3 min — fan-in heartbeat decay
@@ -140,7 +157,7 @@ def scan_batch(batch_dir: Path, cfg: _config.Config) -> None:
         if (batch_dir / marker).exists():
             return
 
-    manifest = dump.load_manifest(batch_dir)
+    manifest = dump.load_manifest(batch_dir, cfg=cfg)
     if not manifest:
         print(f"[watchdog] {project}/{batch_id} manifest missing/corrupt, skip")
         return
@@ -176,8 +193,15 @@ def scan_batch(batch_dir: Path, cfg: _config.Config) -> None:
                 f"[watchdog] mode 2 ({project}/{batch_id}): fan-in heartbeat stale ({stale:.0f}s)"
             )
             for marker in ("_fan_in_started", "_fanin_triggered"):
-                with contextlib.suppress(FileNotFoundError):
-                    (batch_dir / marker).unlink()
+                # ``_fan_in_started`` is liveness-state (not a census kind, design §1.1) —
+                # its deletion is never ledgered (``ledger=None``). ``_fanin_triggered`` IS
+                # the ``batch.fanin_triggered`` kind's delete side (census §1.1a).
+                marker_ledger = (
+                    _lref(cfg, project, batch_id, "batch.fanin_triggered")
+                    if marker == "_fanin_triggered"
+                    else None
+                )
+                _ledger.ledger_unlink(batch_dir / marker, ledger=marker_ledger)
             if workspace:
                 queue_dir = cfg.queue_dir(project)
                 dump.trigger_fan_in_if_ready(project, workspace, batch_id, queue_dir, cfg=cfg)
@@ -216,7 +240,9 @@ def scan_batch(batch_dir: Path, cfg: _config.Config) -> None:
             return
         print(f"[watchdog] mode 3 ({project}/{batch_id}): timeout {timeout} (created {created_at})")
         atomic.atomic_create(batch_dir / "_watchdog_triggered")
-        atomic.atomic_create(batch_dir / "_fanin_triggered")
+        atomic.atomic_create(
+            batch_dir / "_fanin_triggered", ledger=_lref(cfg, project, batch_id, "batch.fanin_triggered")
+        )
         if not workspace:
             print("  ❌ cannot locate workspace, skip")
             return
@@ -280,6 +306,7 @@ def _dump_degraded_fan_in(
         dump.HANDOFF_ROLE_FAN_IN,
         batch_id,
         workspace,
+        ledger=_lref(cfg, project, batch_id, "batch.fanin_env"),
     )
     content = templates.build_fan_in_handoff_md(
         project=project,
@@ -300,7 +327,9 @@ def _dump_degraded_fan_in(
     # the same launchd WatchPaths surface as dump.trigger_fan_in_if_ready — an
     # in-place O_TRUNC window would expose a torn read to the launcher / spawned
     # session (same rationale as the single-task path, dump.write_active_dump §3.7).
-    atomic.atomic_replace(queue_dir / f"{fan_in_task}.md", content)
+    atomic.atomic_replace(
+        queue_dir / f"{fan_in_task}.md", content, ledger=_lref(cfg, project, fan_in_task, "queue.md")
+    )
 
     uri = dump.build_uri(cfg, project, fan_in_task)
     # place-role-explicit-contract (2026-06-29): a (degraded) fan-in window is a worker → ROLE=worker,
@@ -308,6 +337,7 @@ def _dump_degraded_fan_in(
     atomic.atomic_replace(
         queue_dir / f"{fan_in_task}.uri",
         f"WORKSPACE={workspace}\nURI={uri}\nROLE=worker\n",
+        ledger=_lref(cfg, project, fan_in_task, "queue.uri"),
     )
     print(f"  [watchdog] degraded fan-in dumped: queue/{fan_in_task}.{{md,uri}}")
     _notify(
@@ -837,7 +867,7 @@ def _mark_orphan(proj_dir: Path, task_id: str, age_seconds: float) -> None:
         workspace_root=cfg.workspace_root,
         now_iso=dump.now_iso(),
     )
-    atomic.write_with_fsync(blocked_md, content)
+    atomic.write_with_fsync(blocked_md, content, ledger=_lref(cfg, project, task_id, "queue.BLOCKED.md"))
     print(f"  [watchdog mode 5] orphan: {project}/{task_id} (age={age_seconds:.0f}s)")
     _notify(
         f"{task_id} orphan ({age_seconds:.0f}s)",

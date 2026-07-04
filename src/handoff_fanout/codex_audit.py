@@ -47,6 +47,7 @@ from pathlib import Path
 from handoff_fanout import atomic
 from handoff_fanout import config as _config
 from handoff_fanout import handoff_precheck as _pc
+from handoff_fanout import ledger as _ledger
 from handoff_fanout import memory_baseline as _memory_baseline
 from handoff_fanout import succession_authority as _authority
 from handoff_fanout import worktree as _worktree
@@ -2435,6 +2436,21 @@ def _predecessor_spawn_nonce(project: str, self_task: str | None) -> str | None:
     return None
 
 
+# ─── HF-v2 Phase 1b event ledger (additive shadow observer, C0 boundary) ────────
+#
+# ``docs/ledger-writer-census.md`` §1.1b — the succession relay's direct ``.write_text()``
+# of ``queue/<predecessor_task>.done`` was the census's non-dump-python-module uncovered-
+# writer finding for the ``queue.done`` kind. Mirrors dump.py's own ``_lref``.
+
+
+def _lref(cfg: _config.Config, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
+    if not cfg.ledger_enabled_for(project):
+        return None
+    if not _ledger.is_spool_ready_cached(cfg.home, project):
+        return None
+    return _ledger.LedgerWrite(home=cfg.home, project=project, task=task, kind=kind, writer="codex_audit.py")
+
+
 def _succession_relay(
     *,
     project: str,
@@ -2464,7 +2480,8 @@ def _succession_relay(
     dump's own singlepane guard gives it. Never acquire precheck/dump/audit locks while
     holding ``.spawn.lock``.
     """
-    home = _config.home_dir()
+    cfg = _config.load()
+    home = cfg.home
     try:
         token_path = _authority.issue_token(home=home, project=project, task=successor_task)
     except OSError as e:
@@ -2557,7 +2574,8 @@ def _succession_relay(
     if predecessor_task:
         done_path = home / project / "queue" / f"{predecessor_task}.done"
         try:
-            done_path.write_text(
+            _ledger.ledger_write_text(
+                done_path,
                 json.dumps(
                     {
                         "done_by": "succession_relay",
@@ -2566,6 +2584,7 @@ def _succession_relay(
                     }
                 ),
                 encoding="utf-8",
+                ledger=_lref(cfg, project, predecessor_task, "queue.done"),
             )
             sys.stdout.write(
                 f"OK succession-predecessor-done: marked {predecessor_task}.done — the "

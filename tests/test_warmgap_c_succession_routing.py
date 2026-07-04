@@ -370,6 +370,31 @@ def test_succession_marks_predecessor_done(tmp_path, monkeypatch, notify_calls, 
     assert "succession-predecessor-done" in capsys.readouterr().out
 
 
+def test_succession_predecessor_done_records_ledger_event(
+    tmp_path, monkeypatch, notify_calls, capsys
+):
+    """docs/ledger-writer-census.md §1.1b ``queue.done`` fix: ``_succession_relay`` now
+    routes ``done_path.write_text(...)`` through ``ledger.ledger_write_text()`` — a real
+    audit-close --coordinator run with the project opted into ``ledger_shadow_projects``
+    must record a ``queue.done`` update event for the PREDECESSOR task (not the successor)."""
+    home = _home(tmp_path, monkeypatch, config=json.dumps({"ledger_shadow_projects": [PROJECT]}))
+    ws = _git_repo(tmp_path)
+    _forge_predecessor_sidecar(home)
+
+    rc = codex_audit.main_audit_close(_close_argv(ws))
+
+    assert rc == 0
+    from handoff_fanout import ledger
+
+    events = ledger.tail(home, PROJECT, 200)
+    done_events = [e for e in events if e["kind"] == "queue.done" and e["task"] == SELF_TASK]
+    assert done_events, "expected a queue.done ledger event for the predecessor task"
+    assert done_events[-1]["op"] == ledger.OP_UPDATE
+    assert done_events[-1]["writer"] == "codex_audit.py"
+    # the successor's OWN queue.done kind is untouched by this relay (it never marks itself)
+    assert not [e for e in events if e["kind"] == "queue.done" and e["task"] == TASK]
+
+
 def test_succession_predecessor_done_write_failure_is_fail_open(
     tmp_path, monkeypatch, notify_calls, capsys
 ):
