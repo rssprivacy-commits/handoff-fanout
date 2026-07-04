@@ -7,12 +7,23 @@ ledger or a real notification popping up on the machine running the suite.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "install" / "ledger-verify-sweep.sh"
+
+
+def _write_shadow_config(home: Path, projects: list[str]) -> None:
+    """Write ``$HANDOFF_HOME/config.json`` with a ``ledger_shadow_projects`` list — the
+    sweep's scope. The sweep ONLY touches these projects; an absent/empty list ⇒ no-op
+    (P1-2: it must NOT fall back to iterating every top-level dir under $HANDOFF_HOME)."""
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.json").write_text(
+        json.dumps({"ledger_shadow_projects": projects}), encoding="utf-8"
+    )
 
 
 def _make_exec(path: Path, content: str) -> None:
@@ -69,6 +80,7 @@ def test_sweep_script_is_valid_bash() -> None:
 def test_sweep_notifies_after_three_consecutive_degraded_runs(tmp_path: Path) -> None:
     home = tmp_path / "handoff"
     (home / "proj" / "ack").mkdir(parents=True)
+    _write_shadow_config(home, ["proj"])
     bindir = _fake_bin_dir(tmp_path, handoff_output='{"any_degraded": true}')
     osa_log = tmp_path / "osascript.log"
 
@@ -89,6 +101,7 @@ def test_sweep_notifies_after_three_consecutive_degraded_runs(tmp_path: Path) ->
 def test_sweep_resets_counter_on_clean_run(tmp_path: Path) -> None:
     home = tmp_path / "handoff"
     (home / "proj" / "ack").mkdir(parents=True)
+    _write_shadow_config(home, ["proj"])
     degraded_bindir = _fake_bin_dir(tmp_path, handoff_output='{"any_degraded": true}')
     _run_sweep(tmp_path, home, degraded_bindir)
     _run_sweep(tmp_path, home, degraded_bindir)
@@ -103,6 +116,7 @@ def test_sweep_resets_counter_on_clean_run(tmp_path: Path) -> None:
 def test_sweep_treats_failed_verify_call_as_degraded_signal(tmp_path: Path) -> None:
     home = tmp_path / "handoff"
     (home / "proj" / "ack").mkdir(parents=True)
+    _write_shadow_config(home, ["proj"])
     bindir = _fake_bin_dir(tmp_path, handoff_output="", handoff_rc=1)
 
     result = _run_sweep(tmp_path, home, bindir)
@@ -112,19 +126,57 @@ def test_sweep_treats_failed_verify_call_as_degraded_signal(tmp_path: Path) -> N
     assert "failed/timeout" in result.stdout
 
 
-def test_sweep_skips_reserved_directory_names(tmp_path: Path) -> None:
+def test_sweep_only_touches_configured_projects(tmp_path: Path) -> None:
+    """P1-2 regression guard: with many top-level dirs under $HANDOFF_HOME but only ONE in
+    ``ledger_shadow_projects``, the sweep must create ``ledger-state/`` in EXACTLY that one
+    and leave every other dir (unrelated projects, coordination-chain state dirs, and the
+    former ``locks``/``_recovery``/``_gc_quarantine`` reserved names) byte-untouched — no
+    ``mkdir``, no spurious counter. Pre-fix the all-dirs scan polluted every one of them."""
     home = tmp_path / "handoff"
-    (home / "locks").mkdir(parents=True)
-    (home / "_recovery").mkdir(parents=True)
+    # the ONE opted-in project + a spread of dirs that must stay untouched
+    untouched = ["other-proj", "sw-coord-p99", "locks", "_recovery", "_gc_quarantine"]
     (home / "proj" / "ack").mkdir(parents=True)
+    for d in untouched:
+        (home / d).mkdir(parents=True)
+    _write_shadow_config(home, ["proj"])
     bindir = _fake_bin_dir(tmp_path, handoff_output='{"any_degraded": false}')
 
     result = _run_sweep(tmp_path, home, bindir)
 
-    assert result.returncode == 0
-    assert not (home / "locks" / "ledger-state").exists()
-    assert not (home / "_recovery" / "ledger-state").exists()
+    assert result.returncode == 0, result.stderr
     assert (home / "proj" / "ledger-state" / "verify-sweep-degraded-count").exists()
+    for d in untouched:
+        assert not (home / d / "ledger-state").exists(), f"{d} must be left untouched"
+
+
+def test_sweep_no_op_when_no_shadow_projects_configured(tmp_path: Path) -> None:
+    """P1-2: with an existing project dir but NO ``ledger_shadow_projects`` (absent config),
+    the sweep no-ops — it must NOT fall back to iterating all dirs and creating ledger-state
+    for a project that never opted into the shadow ledger."""
+    home = tmp_path / "handoff"
+    (home / "proj" / "ack").mkdir(parents=True)
+    # deliberately NO config.json written
+    bindir = _fake_bin_dir(tmp_path, handoff_output='{"any_degraded": true}')
+
+    result = _run_sweep(tmp_path, home, bindir)
+
+    assert result.returncode == 0
+    assert "no-op" in result.stdout
+    assert not (home / "proj" / "ledger-state").exists()
+
+
+def test_sweep_no_op_when_shadow_projects_list_empty(tmp_path: Path) -> None:
+    """P1-2: an EMPTY ``ledger_shadow_projects`` list is also a no-op (not a fall-back)."""
+    home = tmp_path / "handoff"
+    (home / "proj" / "ack").mkdir(parents=True)
+    _write_shadow_config(home, [])
+    bindir = _fake_bin_dir(tmp_path, handoff_output='{"any_degraded": true}')
+
+    result = _run_sweep(tmp_path, home, bindir)
+
+    assert result.returncode == 0
+    assert "no-op" in result.stdout
+    assert not (home / "proj" / "ledger-state").exists()
 
 
 def test_sweep_no_op_when_handoff_binary_missing(tmp_path: Path) -> None:

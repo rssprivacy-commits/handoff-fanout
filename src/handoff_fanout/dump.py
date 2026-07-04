@@ -227,10 +227,13 @@ def now_iso() -> str:
 def load_manifest(batch_dir: Path, cfg: _config.Config | None = None) -> dict | None:
     """Read ``manifest.json``; mark the batch corrupted and return None on parse failure.
 
-    ``cfg`` is optional (only ``dump.py``'s own ``trigger_fan_in_if_ready`` caller passes
-    its already-loaded one — ``watchdog.py``'s caller is out of 1a scope and never
-    supplies it, so the corrupt-marker ledger event there is simply skipped rather than
-    loading a fresh config on a cold path)."""
+    ``cfg`` is optional. When supplied, the corrupt-manifest ``_corrupted`` sentinel create
+    is ledgered as a ``batch.corrupted`` event; when ``None`` that event is simply skipped
+    (no fresh config loaded on a cold path). Both ``dump.py``'s own ``trigger_fan_in_if_ready``
+    caller and — since 1b — ``watchdog.py``'s ``scan_batch`` caller now thread ``cfg=cfg``
+    through, so the ``batch.corrupted`` event fires on both paths (the
+    census's `batch.corrupted` kind is promoted to COVERED accordingly — see
+    docs/ledger-writer-census.md §1.1)."""
     manifest_path = batch_dir / "manifest.json"
     if not manifest_path.exists():
         return None

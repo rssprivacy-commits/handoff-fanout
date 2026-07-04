@@ -169,8 +169,11 @@ def _fatal(subcode: str, msg: str = "") -> GateResult:
 # this file's existing style (``_home()`` does the same for the bare path).
 
 
-def _lref(cfg: _config.Config, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
-    if not cfg.ledger_enabled_for(project):
+def _lref(cfg: _config.Config | None, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
+    # ``cfg is None`` ⇒ the caller's DEFENSIVE ``_config.load()`` swallowed a config error
+    # unrelated to the ledger (e.g. a malformed ``baseline_hooks`` entry → ``KeyError``) — the
+    # shadow observer stays silent-OFF, never taking the BLOCKED.md fallback path down with it.
+    if cfg is None or not cfg.ledger_enabled_for(project):
         return None
     if not _ledger.is_spool_ready_cached(cfg.home, project):
         return None
@@ -478,7 +481,16 @@ def _write_blocked_md(
         "## audit trail\n\n"
         f"见 `{_audit_path(project, task)}` 完整历史 (含 attempt 0/1/2 三次失败原因).\n"
     )
-    cfg = _config.load()
+    # Ledger gate config loaded DEFENSIVELY: ``_write_blocked_md`` is the retro gate's graceful-
+    # give-up breadcrumb (writes BLOCKED.md so the owner/AI can see WHY it was blocked). A
+    # config.json problem UNRELATED to the ledger (e.g. a malformed ``baseline_hooks`` entry →
+    # ``KeyError`` in ``config.load``) must NOT take this fallback path down with it — the ledger
+    # is a shadow observer, fail silent-OFF (design core invariant). Any load failure ⇒ cfg=None
+    # ⇒ ``_lref`` returns None (the BLOCKED.md is still written via the bare text path).
+    try:
+        cfg = _config.load()
+    except Exception:
+        cfg = None
     _ledger.ledger_append_text(target, body, ledger=_lref(cfg, project, task, "queue.BLOCKED.md"))
     return target
 

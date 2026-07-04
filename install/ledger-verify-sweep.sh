@@ -30,6 +30,7 @@
 set -u
 export HANDOFF_HOME="${HANDOFF_HOME:-$HOME/.claude-handoff}"
 HH="$HANDOFF_HOME"
+CONFIG="$HH/config.json"
 HANDOFF_BIN="${HANDOFF_BIN:-handoff}"
 TMO="${LEDGER_SWEEP_TIMEOUT:-60}"
 DEGRADED_THRESHOLD="${LEDGER_SWEEP_DEGRADED_THRESHOLD:-3}"
@@ -99,13 +100,38 @@ _bump_and_maybe_notify() {
   fi
 }
 
+# _shadow_projects — print the config's ``ledger_shadow_projects`` list (one slug per line).
+# The sweep's scope is EXACTLY the projects opted into the shadow ledger — NOT every top-level
+# dir under $HANDOFF_HOME. The fleet home holds 50+ unrelated project / coordination-chain
+# state dirs; iterating all of them made this advisory sweep ``mkdir -p <dir>/ledger-state``
+# (+ risk a spurious DEGRADED notification) inside EVERY one — cross-fleet filesystem pollution
+# for projects that never opted in (brief §1.2 P1-2). Fail-SAFE to EMPTY on ANY problem (missing
+# file / bad JSON / missing key / non-list / no python3): an empty list ⇒ the sweep no-ops
+# entirely (iterates nothing) — never a fall-back to the all-dirs scan we are removing.
+_shadow_projects() {
+  [ -f "$CONFIG" ] || return 0
+  python3 - "$CONFIG" 2>/dev/null <<'PY'
+import json, sys
+try:
+    projs = json.load(open(sys.argv[1])).get("ledger_shadow_projects", [])
+    if isinstance(projs, list):
+        for p in projs:
+            if isinstance(p, str) and p:
+                print(p)
+except Exception:
+    pass
+PY
+}
+
 echo "[ledger-sweep $(date '+%F %T')] begin"
-for projdir in "$HH"/*/; do
-  [ -d "$projdir" ] || continue
-  proj="$(basename "$projdir")"
-  case "$proj" in
-    locks|_recovery|_gc_quarantine) continue ;;
-  esac
+projects="$(_shadow_projects)"
+if [ -z "$projects" ]; then
+  echo "[ledger-sweep] no ledger_shadow_projects in $CONFIG — no-op (nothing opted into the shadow ledger)"
+  echo "[ledger-sweep $(date '+%F %T')] done"
+  exit 0
+fi
+printf '%s\n' "$projects" | while IFS= read -r proj; do
+  [ -n "$proj" ] || continue
   out="$(_run_verify "$proj")"
   rc=$?
   if [ "$rc" -ne 0 ]; then

@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from handoff_fanout import config as _config
-from handoff_fanout import dump, ledger, retro_gate, watchdog
+from handoff_fanout import dump, gc_singlepane, ledger, retro_gate, watchdog
 
 
 def _init_git(ws: Path) -> None:
@@ -225,3 +225,98 @@ def test_write_blocked_md_records_ledger_append_events(tmp_path: Path, monkeypat
     blocked2 = [e for e in events2 if e["kind"] == "queue.BLOCKED.md"]
     assert len(blocked2) == 2
     assert blocked2[0]["content_hash"] != blocked2[1]["content_hash"]
+
+
+# ─── 1b-fix1 (P1-1): a config.json problem UNRELATED to the ledger must NOT crash the ────
+#     ledger-observed writers. The 1b migration swapped ``_config.home_dir()`` (bare env +
+#     expanduser, never raises) for ``_config.load()`` (raises ``KeyError`` on a structurally-
+#     incomplete ``baseline_hooks`` entry) in gc_singlepane.main + retro_gate._write_blocked_md,
+#     just to obtain a ``cfg`` for the ledger gate. That violated the design core invariant «the
+#     shadow observer never affects/blocks the main flow». The fix loads config DEFENSIVELY
+#     (try/except → cfg=None → ledger silent-OFF) while the main path keeps home_dir().
+
+
+def _write_malformed_ledger_config(home: Path, project: str) -> None:
+    """Write a config.json whose ``baseline_hooks`` has a structurally-incomplete entry
+    (missing the ``command`` key) — valid JSON, but ``config.load`` raises ``KeyError:
+    'command'`` parsing it. It is UNRELATED to the ledger yet co-resident with
+    ``ledger_shadow_projects`` (so a NON-defensive load both crashes AND, had it parsed,
+    would have enabled the ledger — letting the test assert the degraded state is silent-OFF)."""
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.json").write_text(
+        json.dumps(
+            {
+                "ledger_shadow_projects": [project],
+                "baseline_hooks": [{"name": "broken-hook-missing-command"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _make_supervisor_sidecar(home: Path, project: str, task: str, age_days: float = 5.0) -> Path:
+    """A stale, not-live ``supervisor_succession`` singlepane sidecar (+ its workspace) — a
+    gc-singlepane quarantine candidate (mirrors test_gc_singlepane._make_sidecar)."""
+    spdir = home / project / "singlepane"
+    spdir.mkdir(parents=True, exist_ok=True)
+    ws_path = spdir / f"{task}.handoff.code-workspace"
+    ws_path.write_text("{}")
+    queue = home / project / "queue"
+    queue.mkdir(parents=True, exist_ok=True)
+    sp = queue / f"{task}.singlepane"
+    sp.write_text(json.dumps({"workspace": str(ws_path), "role": "supervisor_succession"}))
+    old = time.time() - age_days * 86400.0
+    os.utime(sp, (old, old))
+    return sp
+
+
+def test_write_blocked_md_survives_ledger_unrelated_config_error(tmp_path, monkeypatch) -> None:
+    """P1-1: ``_write_blocked_md`` is the retro gate's graceful-give-up breadcrumb (writes
+    BLOCKED.md so owner/AI see WHY it was blocked). A config.json with a malformed
+    ``baseline_hooks`` entry (``KeyError`` in ``config.load``, unrelated to the ledger) must
+    NOT crash it — the breadcrumb is still written, the ledger degrades to silent-OFF."""
+    home = tmp_path / "handoff"
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    _write_malformed_ledger_config(home, "demo")
+
+    # Pre-fix this raised ``KeyError: 'command'`` from the non-defensive ``_config.load()``.
+    target = retro_gate._write_blocked_md(
+        project="demo",
+        task="t1",
+        subcode="head-drift",
+        attempt_n=1,
+        evidence_path=None,
+        evidence_hash=None,
+        head="deadbeef",
+        session_id="sess-1",
+        reason="a ledger-unrelated config field is broken",
+    )
+    assert target.exists(), "the BLOCKED.md breadcrumb must still be written"
+    assert "BLOCKED — t1" in target.read_text(encoding="utf-8")
+    # Silent-OFF: the load failed → _lref None → no event, despite ``demo`` being nominally
+    # in ``ledger_shadow_projects`` (proving the degradation is "ledger off", not "crash").
+    assert not [e for e in ledger.tail(home, "demo", 20) if e["kind"] == "queue.BLOCKED.md"]
+
+
+def test_gc_singlepane_main_survives_ledger_unrelated_config_error(tmp_path, monkeypatch) -> None:
+    """P1-1: gc-singlepane is a SAFETY-CRITICAL tool that must run (default dry-run) even when
+    the ledger is off for the project. A config.json with a malformed ``baseline_hooks`` entry
+    (``KeyError`` in ``config.load``, unrelated to the ledger) must NOT crash it — dry-run
+    completes, and under ``--execute`` the quarantine still lands (exercising the
+    ``_lref(cfg=None)`` write branch) with the ledger degraded to silent-OFF."""
+    home = tmp_path
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    _write_malformed_ledger_config(home, "proj")
+    monkeypatch.setattr(gc_singlepane, "_live_code_window_titles", lambda: [])
+    sp = _make_supervisor_sidecar(home, "proj", "coord-12")
+
+    # dry-run: pre-fix crashed at ``cfg = _config.load()`` BEFORE any liveness/candidate work.
+    assert gc_singlepane.main(["--project", "proj"]) == 0
+    assert sp.exists(), "dry-run moves nothing"
+
+    # --execute: the quarantine write path calls ``_lref(cfg=None)`` for the sidecar kind.
+    assert gc_singlepane.main(["--project", "proj", "--execute"]) == 0
+    assert not sp.exists(), "quarantine still moves the stale sidecar"
+    assert (home / "_gc_quarantine").exists()
+    # Silent-OFF: no ledger event despite ``proj`` being nominally in ledger_shadow_projects.
+    assert not [e for e in ledger.tail(home, "proj", 20) if e["kind"] == "queue.singlepane"]

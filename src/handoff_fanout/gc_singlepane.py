@@ -44,8 +44,11 @@ from handoff_fanout import ledger as _ledger
 # ``_lref`` (same signature/semantics).
 
 
-def _lref(cfg: _config.Config, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
-    if not cfg.ledger_enabled_for(project):
+def _lref(cfg: _config.Config | None, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
+    # ``cfg is None`` ⇒ ``main``'s DEFENSIVE ``_config.load()`` swallowed a config error
+    # unrelated to the ledger (e.g. a malformed ``baseline_hooks`` entry → ``KeyError``) — the
+    # shadow observer stays silent-OFF, never crashing this safety-critical GC path.
+    if cfg is None or not cfg.ledger_enabled_for(project):
         return None
     if not _ledger.is_spool_ready_cached(cfg.home, project):
         return None
@@ -263,8 +266,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    cfg = _config.load()
-    root = cfg.home
+    root = _config.home_dir()
+    # Ledger gate config loaded DEFENSIVELY: the ledger is a shadow observer that must NEVER
+    # affect/block the main flow (design core invariant). A config.json problem UNRELATED to the
+    # ledger (e.g. a malformed ``baseline_hooks`` entry → ``KeyError`` in ``config.load``) must
+    # degrade to "ledger off" here, not crash this safety-critical GC tool — which runs (default
+    # dry-run) even when the ledger is disabled for the project. ``home_dir()`` above is the
+    # byte-identical pre-1b main-path home resolver (bare env + expanduser, never raises).
+    try:
+        cfg = _config.load()
+    except Exception:
+        cfg = None
     live = _live_code_window_titles()
     if live is None:
         print(
