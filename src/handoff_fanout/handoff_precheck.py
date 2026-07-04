@@ -311,6 +311,23 @@ def precheck_dir(project: str) -> Path:
 # bound was never derived from the "same session ⇒ same intent" assumption this
 # round disproved — it was always sized for "session identity is unavailable at
 # all", which this round's finding does not touch.
+#
+# R6 (post THIRD external-audit round on this candidate — two independent
+# workflows-deep-review passes converging on the same low-risk residual gap
+# after v5's TTL fix already closed most of the exposure): the two candidates
+# above ("cwd-vs-cached-project mismatch" and a new "most-recently-touched
+# project" pointer) were rejected in v5 for good reason — but the audit noted
+# neither rejection ruled out a much narrower, purely-observational version of
+# the first: not "cwd basename differs from the cached project" (the common,
+# legitimate shape of most real chained calls — see the v5 comment above), but
+# "cwd basename equals the name of a DIFFERENT project that is ALREADY known
+# (has its own directory under $HANDOFF_HOME)". That is a much stronger,
+# rarer signal — it means the caller's cwd itself looks like it IS another
+# real project, not merely "some orchestrator directory" — and it costs
+# nothing beyond escalating :func:`_log_context_resolved`'s existing
+# unconditional INFO line to a WARN in that specific case. No new artifact, no
+# new gate, no change to which (project, workspace) is returned — see
+# :func:`_cwd_matches_known_other_project`.
 def context_dir(project: str) -> Path:
     """Per-project directory for the --task context cache."""
     return _config.home_dir() / project / "context"
@@ -395,6 +412,40 @@ def _log_context_resolved(task: str, project: str, workspace: Path, via: str) ->
         f"INFO task-context-resolved: {task} -> project={project} workspace={workspace} "
         f"(via={via})\n"
     )
+
+
+def _cwd_matches_known_other_project(project: str, home: Path) -> str | None:
+    """R6 (post THIRD external-audit round — workflows deep-review, two
+    independent convergences on this exact low-risk addition): a purely
+    READ-ONLY cross-check for the ``own``-bucket branch of
+    :func:`load_task_context`, deliberately narrower than the naive
+    "cwd basename != cached project name" comparison the v5 comment above
+    explicitly rejected as a disqualifying signal. That naive comparison is
+    the COMMON, LEGITIMATE shape of nearly every real chained call (``audit-run``
+    etc. invoked from an orchestrator/coordinator cwd that is NOT the resolved
+    project's own directory) — using it here would flood the log with WARNs on
+    the overwhelming majority of normal, correct auto-resolutions and train
+    operators to ignore it (the exact failure mode the audit warned against).
+
+    The precise, narrower condition: does the caller's cwd basename equal the
+    name of a DIFFERENT project that already has its OWN directory under
+    ``$HANDOFF_HOME`` (i.e. a project that has itself run ``precheck``/some
+    other command before — a real, previously-known project, not just any
+    arbitrary orchestrator directory name)? Only in that specific case does an
+    ``own``-bucket cache hit look suspicious enough to escalate the log level:
+    the cwd itself looks like it IS another known project, yet the
+    session-confirmed cache is about to route the call somewhere else. Still
+    just a stronger prior for "possibly worth a human glance" — not proof of
+    misrouting (see :func:`load_task_context`'s v5 comment on why no signal at
+    call time can prove intent) — so it changes ONLY the log line, never the
+    resolution actually returned.
+    """
+    cwd_name = Path.cwd().name
+    if cwd_name == project:
+        return None
+    if cwd_name in _candidate_projects(home):
+        return cwd_name
+    return None
 
 
 def write_task_context(task: str, project: str, workspace: Path) -> None:
@@ -631,7 +682,26 @@ def load_task_context(task: str) -> tuple[str, Path] | None:
         return None
     if len(own) == 1:
         project, rec = own[0]
-        _log_context_resolved(task, project, rec["workspace"], via="session")
+        other_project = _cwd_matches_known_other_project(project, home)
+        if other_project is not None:
+            # R6: cwd itself looks like an already-known DIFFERENT project, yet
+            # the session-confirmed cache is routing here anyway — escalate the
+            # normally-INFO observability line to a loud WARN so it's not just
+            # observable but actually noticed. Read-only: the resolution below
+            # is UNCHANGED (still the cached project/workspace) — see
+            # ``_cwd_matches_known_other_project``'s docstring for why this
+            # narrower condition (not a plain cwd-vs-cached-project mismatch)
+            # was chosen.
+            sys.stderr.write(
+                f"WARN task-context-cross-project-own-hit: task {task!r} cwd "
+                f"{Path.cwd()} basename matches an existing OTHER project "
+                f"{other_project!r}, but the session-confirmed context cache "
+                f"routed this call to project={project} workspace={rec['workspace']} "
+                "— routing UNCHANGED (still using the cached resolution); if "
+                "unexpected pass --project/--workspace explicitly\n"
+            )
+        else:
+            _log_context_resolved(task, project, rec["workspace"], via="session")
         return project, rec["workspace"]
 
     if len(unknown) > 1:

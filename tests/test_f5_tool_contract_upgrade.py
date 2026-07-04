@@ -644,6 +644,85 @@ def test_warn_context_expired_distinguishes_negative_age_from_genuine_staleness(
     assert "task-context-expired" not in err
 
 
+# ─── R6 (post THIRD external-audit round — two independent workflows deep-
+# review passes converging on this residual, purely-observational gap): the
+# own-bucket ``_log_context_resolved`` line is escalated to a loud WARN ONLY
+# when cwd's basename equals the name of an ALREADY-KNOWN other project (a
+# stronger, rarer signal than the naive "cwd != cached project" comparison v5
+# explicitly rejected for flooding the log on ordinary, correct chained calls)
+# ────────────────────────────────────────────────────────────────────────────
+
+
+def test_load_task_context_own_session_cwd_matches_known_other_project_warns(
+    handoff_home, tmp_path, monkeypatch, capsys
+):
+    """cwd's basename exactly equals the name of a DIFFERENT project that
+    already has its own directory under $HANDOFF_HOME (i.e. a real, previously
+    -known project — not just any orchestrator directory name). The
+    session-confirmed ``own`` bucket still resolves and returns the CACHED
+    (project, workspace) pair unchanged (routing is never altered — this is
+    observability-only), but the log line escalates from the routine INFO
+    ``task-context-resolved`` to the new, loud
+    ``task-context-cross-project-own-hit`` WARN."""
+    ws = tmp_path / "ws-r6-own"
+    ws.mkdir()
+    other_project = "other-known-project"
+    # "other-known-project" is a real, already-known project — it has its own
+    # directory under $HANDOFF_HOME (as if it had itself run `precheck` before).
+    (handoff_home / other_project).mkdir()
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-r6")
+    handoff_precheck.write_task_context(TASK, PROJECT, ws)
+
+    # Caller's cwd is a DIFFERENT directory that just happens to be NAMED
+    # exactly like the already-known "other-known-project".
+    caller_cwd = tmp_path / other_project
+    caller_cwd.mkdir()
+    monkeypatch.chdir(caller_cwd)
+
+    result = handoff_precheck.load_task_context(TASK)
+    # Routing is UNCHANGED — still the session-confirmed cache hit, not None
+    # and not silently redirected to "other-known-project".
+    assert result == (PROJECT, ws)
+
+    err = capsys.readouterr().err
+    assert "task-context-cross-project-own-hit" in err
+    assert other_project in err
+    assert PROJECT in err
+    # The routine INFO tag must NOT also appear — the WARN replaces it for
+    # this specific hit, it doesn't merely add noise alongside it.
+    assert "task-context-resolved" not in err
+
+
+def test_load_task_context_own_session_unrelated_cwd_still_only_logs_info(
+    handoff_home, tmp_path, monkeypatch, capsys
+):
+    """Guard against the naive, audit-rejected implementation: an ordinary
+    chained call from an orchestrator/coordinator cwd whose basename does NOT
+    correspond to any already-known project (the COMMON, legitimate shape of
+    real ``audit-run``/etc. invocations — see the R5 comment on
+    ``load_task_context``) must keep printing only the routine INFO
+    ``task-context-resolved`` line, via=session — the new WARN must NOT fire
+    just because cwd's basename differs from the cached project name."""
+    ws = tmp_path / "ws-r6-unrelated"
+    ws.mkdir()
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-r6-unrelated")
+    handoff_precheck.write_task_context(TASK, PROJECT, ws)
+
+    # Orchestrator cwd — its basename ("caller-cwd-unrelated") is NOT the name
+    # of any directory under $HANDOFF_HOME (only "demo"/PROJECT exists there).
+    caller_cwd = tmp_path / "caller-cwd-unrelated"
+    caller_cwd.mkdir()
+    monkeypatch.chdir(caller_cwd)
+
+    assert handoff_precheck.load_task_context(TASK) == (PROJECT, ws)
+    err = capsys.readouterr().err
+    assert "task-context-resolved" in err
+    assert "via=session" in err
+    assert "task-context-cross-project-own-hit" not in err
+
+
 def test_cross_project_same_task_slug_does_not_clobber(handoff_home, tmp_path, capsys):
     """Reviewer-flagged core fix: two DIFFERENT projects using the IDENTICAL task
     slug must NOT silently overwrite each other's cache, and a later omitted-args
