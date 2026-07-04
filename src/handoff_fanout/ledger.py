@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import uuid
@@ -73,6 +74,18 @@ COVERED_KINDS: frozenset[str] = frozenset(
         "batch.fanin_blocked",
         "batch.sub.done",
         "batch.sub.env",
+        # 1b (docs/ledger-writer-census.md §1.1a/§1.1): these 6 kinds' ONLY known uncovered
+        # writer was a watchdog.py/worktree.py/gc_singlepane.py call site that never threaded
+        # `cfg`/`ledger=` — now fixed (watchdog.py's `_lref` mirrors dump.py's; worktree.py's
+        # GC reclaim and gc_singlepane.py's `_quarantine()` route through `ledger_unlink()` /
+        # `ledger_quarantine()` respectively). Promoted from UNVERIFIABLE now that every
+        # known possible writer for each is covered.
+        "queue.md",
+        "ack.worktree",
+        "queue.singlepane",
+        "batch.corrupted",
+        "batch.fanin_env",
+        "batch.fanin_triggered",
     }
 )
 
@@ -83,88 +96,38 @@ UNVERIFIABLE_KINDS: dict[str, list[str]] = {
     "ack.spawned": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
     "ack.submitted": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
     "launched": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
-    # P1-alpha (fix3): three independent uncovered writers, none through the ledger=
-    # facade — the census's original "instruction-text writer" blind spot (templates.py /
-    # retro_gate.py teach a bare `touch`) plus a third, non-dump python module
-    # (codex_audit.py) that writes this kind directly on every succession relay.
+    # P1-alpha (fix3) — 1b closed the codex_audit.py python-uncovered writer (succession
+    # relay now routes through ledger_write_text()); the two out-of-band instruction-text
+    # writers below are prompt/brief text, not code, and stay unfixable in-scope.
     "queue.done": [
-        "python-uncovered: codex_audit.py:2366-2377 succession_relay `done_path.write_text(...)` "
-        "on EVERY coordinator succession/handoff — never routed through ledger_write_text()",
         "out-of-band: templates.py:338 teaches the AI session `touch {handoff_home}/{project}/queue/{task}.done`",
-        "out-of-band: retro_gate.py:459 teaches the AI session `touch {queue_dir}/{task}.done` "
+        "out-of-band: retro_gate.py:480 teaches the AI session `touch {queue_dir}/{task}.done` "
         "(the give-up path on a blocked retro gate)",
     ],
     # P1-beta (fix3): watchdog.py's own mode-4 recovery instructions (printed to a human/
     # AI operator, not a python call site) hand-write this kind — an out-of-band writer
     # the census's original code-only scan never surfaced.
     "batch.sub.blocked": [
-        "out-of-band: watchdog.py:251 mode-4 (529-suspected) recovery instructions teach "
+        "out-of-band: watchdog.py:277 mode-4 (529-suspected) recovery instructions teach "
         "the operator/AI session `touch {batch_dir}/{sub_id}.blocked` (the give-up path "
         "that triggers degraded fan-in) — never routed through the facade",
     ],
-    # Mixed ownership (design v3.3 §0/§1.2): python (dump.py/spawn.py) creates/updates/
-    # deletes it via the facade, but install/auto-continue.sh (bash, out-of-band) ALSO
-    # consumes it — `mv "$URI_FILE" "$LAUNCHED_FILE"` on dispatch, and restores it via
-    # `mv "$LAUNCHED_FILE" "$URI_FILE"` on a retry/defer path. python-side coverage alone
-    # can never make this kind's on-disk state fully explained; per AC-1 any uncovered
-    # possible writer forces the WHOLE kind to UNVERIFIABLE, not just the delete side.
+    # Mixed ownership (design v3.3 §0/§1.2): python (dump.py/spawn.py, and now watchdog.py's
+    # degraded fan-in path — 1b fix) creates/updates/deletes it via the facade, but
+    # install/auto-continue.sh (bash, out-of-band, deferred to 1b-2) ALSO consumes it —
+    # `mv "$URI_FILE" "$LAUNCHED_FILE"` on dispatch, and restores it via `mv
+    # "$LAUNCHED_FILE" "$URI_FILE"` on a retry/defer path. That single out-of-band writer
+    # is enough (AC-1: any uncovered possible writer forces the WHOLE kind UNVERIFIABLE).
     "queue.uri": [
-        "out-of-band: install/auto-continue.sh (bash) mv's queue/<task>.uri -> launched/<task>-*.txt on dispatch (and back, on retry)",
-        "python-uncovered: watchdog.py _dump_degraded_fan_in (mode 3) atomic_replace's the fan-in queue/<task>.uri directly, bypassing the ledger= facade",
+        "out-of-band: install/auto-continue.sh (bash) mv's queue/<task>.uri -> launched/<task>-*.txt on dispatch (and back, on retry) — deferred to 1b-2 (launcher slice)",
     ],
-    # P1-A (fix2 re-audit): the census's original wide-scan self-proof (§3) filtered wide
-    # hits by MODULE membership ("outside dump.py/spawn.py ⇒ automatically 1b, doesn't
-    # affect 1a scope") — that is the wrong test. Coverage is a property of (kind × op),
-    # not of which module happens to call the primitive: watchdog.py is a python, in-scope-
-    # adjacent module that reaches several of dump.py's own in-scope KINDS through call
-    # sites that never pass `ledger=` / never thread `cfg` through — see
-    # docs/ledger-writer-census.md §3 for the corrected self-proof method and the full
-    # per-call-site evidence. Every kind below was previously (wrongly) COVERED.
-    "queue.md": [
-        "python-uncovered: watchdog.py _dump_degraded_fan_in (mode 3, watchdog.py:303) "
-        "atomic_replace's queue/<fan_in_task>.md directly — no ledger= kwarg, bypasses the "
-        "facade dump.py's own happy-path write goes through",
-    ],
+    # 1b closed watchdog.py's mode-5 write_with_fsync gap (now threads `ledger=`) and
+    # retro_gate.py's bare open(...'a') gap (now routes through ledger_append_text()). The
+    # templates.py out-of-band instruction text is prompt/brief text, not code — unfixable
+    # in-scope, so this kind stays UNVERIFIABLE on that one remaining writer.
     "queue.BLOCKED.md": [
         "out-of-band: templates.py:165/:176/:482 teaches the AI session to hand-write "
         "queue/<task>.BLOCKED.md (echo instructions + a heredoc), never through the facade",
-        "python-uncovered: watchdog.py _mark_orphan (mode 5, watchdog.py:840) "
-        "write_with_fsync's queue/<task>.BLOCKED.md directly — no ledger= kwarg",
-        # fix3 P1-delta rescan (non-dump-family python module sweep, `open(...'a')` idiom
-        # the earlier write-primitive grep missed entirely): a THIRD, independent uncovered
-        # writer — doesn't change this kind's classification (already UNVERIFIABLE above),
-        # recorded for census completeness per the "honest coverage" DoD.
-        "python-uncovered: retro_gate.py:463 _write_blocked_md bare `open(target, \"a\")`'s "
-        "queue/<task>.BLOCKED.md directly — no ledger= kwarg, no atomic.py chokepoint at all",
-    ],
-    "ack.worktree": [
-        "python-uncovered: worktree.py gc (worktree.py:1387, :1410) bare "
-        "`.unlink(missing_ok=True)`'s the ack/<task>.worktree sidecar on reclaim — never "
-        "routed through ledger_unlink()",
-    ],
-    "queue.singlepane": [
-        "python-uncovered: gc_singlepane.py `_quarantine()` (gc_singlepane.py:211) "
-        "`shutil.move`'s the queue/<task>.singlepane sidecar into `_gc_quarantine/` "
-        "(op=quarantine) — never routed through the facade",
-    ],
-    "batch.corrupted": [
-        "python-uncovered: watchdog.py's own manifest precheck (watchdog.py:143, "
-        "`dump.load_manifest(batch_dir)`) never threads `cfg` through, so a manifest-parse "
-        "failure detected THERE never builds a ledger ref (dump.py's own docstring on "
-        "load_manifest already flags this as skipped, but the kind was still marked "
-        "covered — inconsistent with AC-1)",
-    ],
-    "batch.fanin_env": [
-        "python-uncovered: watchdog.py _dump_degraded_fan_in (mode 3, watchdog.py:278) "
-        "calls dump.write_role_env(batch_dir / \"fan-in.env\", ...) without a `ledger=` "
-        "kwarg, bypassing the facade",
-    ],
-    "batch.fanin_triggered": [
-        "python-uncovered create: watchdog.py mode 3 timeout path (watchdog.py:219) "
-        "`atomic.atomic_create(batch_dir / \"_fanin_triggered\")` with no ledger= kwarg",
-        "python-uncovered delete: watchdog.py mode 2 stale-heartbeat reset "
-        "(watchdog.py:180) bare `.unlink()`'s the same marker before re-triggering, never "
-        "routed through any facade",
     ],
 }
 
@@ -576,6 +539,49 @@ def ledger_write_text(
     record(ledger, path, op=OP_UPDATE, content_hash=content_hash16(data))
 
 
+def ledger_append_text(
+    path: Path, content: str, *, encoding: str = "utf-8", ledger: LedgerWrite | None = None
+) -> None:
+    """``open(path, "a").write()`` + an update event (1b: no append facade existed before —
+    ``ledger_write_text`` is overwrite semantics, wrong for retro_gate.py's idempotent
+    multi-block BLOCKED.md). Uses ``OP_UPDATE`` (not ``OP_CREATE``): an append targets a
+    file that may already exist, so it is semantically closer to update. The content hash
+    is computed on the FULL file AFTER the append (not just the appended chunk) — verify's
+    per-relpath comparison keys on the file's current content identity, not on any single
+    write's delta. ``ledger=None`` is a byte-identical no-op vs. the raw ``open(...,
+    "a").write()`` it replaced: no post-append re-read (that read exists only to compute a
+    hash nobody will consume)."""
+    with open(path, "a", encoding=encoding) as fh:
+        fh.write(content)
+    if ledger is None:
+        return
+    try:
+        full_hash = content_hash16(path.read_bytes())
+    except OSError:
+        full_hash = None
+    record(ledger, path, op=OP_UPDATE, content_hash=full_hash)
+
+
+def ledger_quarantine(src: Path, dst: Path, *, ledger: LedgerWrite | None = None) -> None:
+    """``shutil.move(src, dst)`` + an ``op=quarantine`` tombstone (1b: no quarantine facade
+    existed before — ``gc_singlepane.py``'s ``_quarantine()`` moves a live sidecar out from
+    under its kind's relpath without deleting it, which ``ledger_unlink`` cannot express).
+    Mirrors :func:`ledger_unlink`'s "snapshot content BEFORE the operation erases it from
+    this relpath" ordering — the tombstone's ``content_hash`` is the pre-move hash (or
+    ``None`` + a ``delete_reason`` if unreadable), matching the tombstone-hash rule
+    (design §3.1) even though quarantine does not destroy the bytes, only their relpath.
+    ``ledger=None`` is a byte-identical no-op vs. the raw ``shutil.move()`` it replaced: no
+    pre-move content read."""
+    if ledger is None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        return
+    pre_hash, unreadable_reason = _pre_unlink_snapshot(src)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    record(ledger, src, op=OP_QUARANTINE, content_hash=pre_hash, delete_reason=unreadable_reason)
+
+
 # ─── replay ──────────────────────────────────────────────────────────────────────
 
 
@@ -840,6 +846,141 @@ def _read_epoch(home: Path, project: str) -> int:
         return 0
 
 
+# ─── multi-task verify (1b: `handoff ledger verify --all`) ───────────────────────
+#
+# Longest-suffix-first so e.g. ".BLOCKED.md" is matched before the shorter ".md" would
+# wrongly claim it, and "ack.singlepane_busy.txt" before a hypothetical bare ".txt".
+
+_QUEUE_TASK_SUFFIXES = (".BLOCKED.md", ".md", ".uri", ".singlepane", ".done", ".heartbeat")
+_ACK_TASK_SUFFIXES = (".singlepane_busy.txt", ".worktree", ".queued", ".old_ready", ".spawned", ".submitted")
+_BATCH_SUB_TASK_SUFFIXES = (".done", ".blocked", ".heartbeat", ".env")
+# batch-dir entries that are NOT a sub-task id's sidecar (design §1.1a "not a kind" list +
+# dump.py's own SPECIAL_MARKERS, which all start with "_") — excluded so e.g. "fan-in.env"
+# never gets misread as a sub-task literally named "fan-in".
+_BATCH_LEVEL_NAMES = frozenset({"manifest.json", "fan-in.env"})
+
+
+def _enumerate_tasks(home: Path, project: str) -> set[str]:
+    """Reverse on-disk sidecar filenames under ``queue/`` + ``ack/`` + ``batches/*/`` into a
+    task-id set: "every task that still has a breadcrumb on disk RIGHT NOW" (design §3.1's
+    "--all"/多任务扫描来源). Deliberately does NOT replay the whole ledger to reconstruct
+    historical task ids — a long-GC'd task's stale ledger entries would resurrect it here
+    and manufacture spurious ``missing`` reports for sidecars that were legitimately
+    cleaned up (docs/ledger-writer-census.md §6 DoD: "不要尝试 replay 整个账本反推所有历史
+    task"). A batch directory's own name is included as a task id too (the ``batch.*``
+    kinds key their events on the batch id, not a sub-task id)."""
+    root = home / project
+    tasks: set[str] = set()
+
+    queue_dir = root / "queue"
+    if queue_dir.is_dir():
+        for p in queue_dir.iterdir():
+            if not p.is_file() or _is_transient_tmp(p.name):
+                continue
+            for suffix in _QUEUE_TASK_SUFFIXES:
+                if p.name.endswith(suffix):
+                    tasks.add(p.name[: -len(suffix)])
+                    break
+
+    ack_dir = root / "ack"
+    if ack_dir.is_dir():
+        for p in ack_dir.iterdir():
+            if not p.is_file() or _is_transient_tmp(p.name):
+                continue
+            for suffix in _ACK_TASK_SUFFIXES:
+                if p.name.endswith(suffix):
+                    tasks.add(p.name[: -len(suffix)])
+                    break
+
+    batches_dir = root / "batches"
+    if batches_dir.is_dir():
+        for batch_dir in batches_dir.iterdir():
+            if not batch_dir.is_dir():
+                continue
+            tasks.add(batch_dir.name)
+            for p in batch_dir.iterdir():
+                if not p.is_file() or _is_transient_tmp(p.name):
+                    continue
+                if p.name in _BATCH_LEVEL_NAMES or p.name.startswith("_"):
+                    continue
+                for suffix in _BATCH_SUB_TASK_SUFFIXES:
+                    if p.name.endswith(suffix):
+                        tasks.add(p.name[: -len(suffix)])
+                        break
+
+    return tasks
+
+
+def verify_all(home: Path, project: str) -> dict:
+    """Multi-task ``verify`` (design §3.1's "--all"): one three-state report per task
+    discovered by :func:`_enumerate_tasks`, plus a project-level per-kind summary.
+
+    Returns::
+
+        {
+          "project": ..., "epoch": <int>,
+          "tasks": {"<task>": <verify() report>, ...},
+          "summary": {
+            "<kind>": {
+              "tasks_seen": <int>,  # how many tasks' reports include this kind at all
+              "ok": <int>, "degraded": <int>, "unverifiable": <int>,
+              "any_degraded": bool,
+            }, ...
+          },
+        }
+    """
+    tasks = sorted(_enumerate_tasks(home, project))
+    task_reports = {t: verify(home, project, t) for t in tasks}
+
+    summary: dict[str, dict] = {}
+    for report in task_reports.values():
+        for kind, kind_report in report["kinds"].items():
+            agg = summary.setdefault(
+                kind,
+                {"tasks_seen": 0, "ok": 0, "degraded": 0, "unverifiable": 0, "any_degraded": False},
+            )
+            agg["tasks_seen"] += 1
+            if kind_report["state"] == STATE_OK:
+                agg["ok"] += 1
+            elif kind_report["state"] == STATE_DEGRADED:
+                agg["degraded"] += 1
+                agg["any_degraded"] = True
+            else:
+                agg["unverifiable"] += 1
+
+    return {
+        "project": project,
+        "epoch": _read_epoch(home, project),
+        "tasks": task_reports,
+        "summary": summary,
+    }
+
+
+def _verify_latest_path(home: Path, project: str) -> Path:
+    return state_dir(home, project) / "verify-latest.json"
+
+
+def write_verify_latest(home: Path, project: str, report: dict) -> Path:
+    """Persist a ``verify_all`` report to ``ledger-state/verify-latest.json`` (design §3.1:
+    consumed by the hourly sweep + a coordinator's §0 glance at a project's ledger health).
+    Hand-rolled temp+``os.replace`` (this module cannot import ``atomic`` — ``atomic.py``
+    already imports ``ledger`` for its own facade chokepoints, so the reverse import would
+    cycle): a reader never observes a partially-written report. Not itself a ledgered
+    event — this file is the shadow ledger's OWN diagnostic output, not a sidecar the
+    census tracks."""
+    path = _verify_latest_path(home, project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    data = (json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    return path
+
+
 # ─── CLI: `handoff ledger {verify,tail,append,probe}` ────────────────────────────
 
 
@@ -851,9 +992,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_verify = sub.add_parser("verify", help="per-file-kind x covered-op three-state report")
+    p_verify = sub.add_parser(
+        "verify", help="per-file-kind x covered-op three-state report (single task or --all)"
+    )
     p_verify.add_argument("--project", required=True)
-    p_verify.add_argument("--task", required=True)
+    verify_target = p_verify.add_mutually_exclusive_group(required=True)
+    verify_target.add_argument("--task")
+    verify_target.add_argument(
+        "--all", action="store_true", help="scan every task with a live sidecar breadcrumb"
+    )
 
     p_tail = sub.add_parser("tail", help="print the last N raw events")
     p_tail.add_argument("--project", required=True)
@@ -882,7 +1029,11 @@ def main(argv: list[str] | None = None) -> int:
     home = _config.home_dir()
 
     if args.cmd == "verify":
-        report = verify(home, args.project, args.task)
+        if args.all:
+            report = verify_all(home, args.project)
+            write_verify_latest(home, args.project, report)
+        else:
+            report = verify(home, args.project, args.task)
         print(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True))
         return 0
 

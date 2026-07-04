@@ -1,0 +1,149 @@
+#!/bin/zsh
+# ledger-verify-sweep.sh — HF-v2 Phase 1b hourly `handoff ledger verify --all` advisory
+# sweep (design audits/hf-v2-evolution-design.md v3.3 §3.1: "1b 把 handoff ledger verify
+# --all 挂进 hourly wrapper" + "DEGRADED 连续 ≥3 次 → osascript 通知 owner").
+#
+# Placement note (worker decision, per brief §1.3): kept as a TRACKED source file under
+# install/ — like worker-autoclose-sweep-all.sh's ROLE, but that script itself lives only
+# as a deployed runtime artifact under ~/.claude-handoff/supervisor-monitor/, never
+# committed to this repo. This file stays reviewable/testable in-tree instead. It is NOT
+# on the post-commit auto-deploy manifest (that hook only matches the two literal paths
+# install/auto-continue.sh / install/dump-handoff.py — see .git/hooks/post-commit) and
+# install.sh does not copy it anywhere: the coordinator copies it to
+# ~/.claude-handoff/supervisor-monitor/ledger-verify-sweep.sh + wires an hourly launchd
+# job (mirroring the worker-autoclose-sweep-all.sh precedent) as a POST-review deploy
+# action — this worker does not install any scheduler (§1.3: "不要自己去装 launchd plist
+# / 接入真实 hourly 调度").
+#
+# SAFETY:
+#   • Pure read: `handoff ledger verify --all` never gates/blocks/mutates a sidecar — it
+#     only replays events.jsonl + scans the filesystem (see ledger.py's own C0 boundary
+#     docstring). The only write this SCRIPT itself performs is its own persistent
+#     DEGRADED counter file, never a project sidecar.
+#   • Gated by ledger_shadow_projects implicitly: a project not opted in just reports an
+#     UNVERIFIABLE-heavy (never falsely OK) report — see ledger.py's verify() fail-safe.
+#   • BOUNDED: each per-project `handoff ledger verify --all` call is hard-bounded to
+#     $LEDGER_SWEEP_TIMEOUT seconds (default 60) — a wedged project never blocks the
+#     fleet-wide loop (mirrors worker-autoclose-sweep-all.sh's run_one bound).
+#   • Advisory only: a failed/timed-out verify call is treated as a DEGRADED signal for
+#     the notification counter (never crashes the sweep, never touched exit code beyond 0).
+set -u
+export HANDOFF_HOME="${HANDOFF_HOME:-$HOME/.claude-handoff}"
+HH="$HANDOFF_HOME"
+CONFIG="$HH/config.json"
+HANDOFF_BIN="${HANDOFF_BIN:-handoff}"
+TMO="${LEDGER_SWEEP_TIMEOUT:-60}"
+DEGRADED_THRESHOLD="${LEDGER_SWEEP_DEGRADED_THRESHOLD:-3}"
+
+command -v "$HANDOFF_BIN" >/dev/null 2>&1 || {
+  echo "[ledger-sweep] '$HANDOFF_BIN' CLI not on PATH — skip (fail-safe no-op)"
+  exit 0
+}
+[ -d "$HH" ] || { echo "[ledger-sweep] HANDOFF_HOME missing: $HH"; exit 0; }
+
+TIMEOUT_BIN=""
+for cand in /opt/homebrew/bin/timeout /opt/homebrew/bin/gtimeout /usr/local/bin/gtimeout /usr/bin/timeout; do
+  if [ -x "$cand" ]; then
+    TIMEOUT_BIN="$cand"
+    break
+  fi
+done
+
+# _run_verify <proj> — print `handoff ledger verify --project <proj> --all` JSON to
+# stdout, hard-bounded to $TMO seconds. Mirrors worker-autoclose-sweep-all.sh's run_one
+# dual-path (external `timeout` binary when present, self-contained background-pid +
+# watchdog fallback otherwise — macOS ships neither `timeout` nor `gtimeout` by default).
+_run_verify() {
+  local proj="$1"
+  if [ -n "$TIMEOUT_BIN" ]; then
+    "$TIMEOUT_BIN" -k 3 "$TMO" "$HANDOFF_BIN" ledger verify --project "$proj" --all 2>&1
+    return $?
+  fi
+  "$HANDOFF_BIN" ledger verify --project "$proj" --all 2>&1 &
+  local pid=$!
+  ( sleep "$TMO"; kill -TERM "$pid" 2>/dev/null; sleep 3; kill -KILL "$pid" 2>/dev/null ) &
+  local watch_pid=$!
+  wait "$pid" 2>/dev/null
+  local rc=$?
+  kill -TERM "$watch_pid" 2>/dev/null
+  wait "$watch_pid" 2>/dev/null
+  return $rc
+}
+
+_counter_path() {
+  echo "$HH/$1/ledger-state/verify-sweep-degraded-count"
+}
+
+# _bump_and_maybe_notify <proj> <1|0> — a PERSISTENT (survives across sweep invocations)
+# consecutive-DEGRADED counter per project. Resets to 0 on a clean run; fires ONE
+# osascript notification the moment the count reaches $DEGRADED_THRESHOLD, then keeps
+# counting past it silently (no repeat-notification spam every subsequent hour) until a
+# clean run resets it.
+_bump_and_maybe_notify() {
+  local proj="$1" degraded="$2"
+  local cpath
+  cpath="$(_counter_path "$proj")"
+  mkdir -p "$(dirname "$cpath")"
+  local n=0
+  if [ -f "$cpath" ]; then
+    n="$(cat "$cpath" 2>/dev/null)"
+    case "$n" in (''|*[!0-9]*) n=0 ;; esac
+  fi
+  if [ "$degraded" = "1" ]; then
+    n=$((n + 1))
+  else
+    n=0
+  fi
+  echo "$n" > "$cpath"
+  if [ "$n" -eq "$DEGRADED_THRESHOLD" ]; then
+    osascript -e "display notification \"$proj: handoff ledger verify --all DEGRADED ${n} 次连续\" with title \"HF-v2 ledger sweep\" subtitle \"$proj\" sound name \"Basso\"" >/dev/null 2>&1
+  fi
+}
+
+# _shadow_projects — print the config's ``ledger_shadow_projects`` list (one slug per line).
+# The sweep's scope is EXACTLY the projects opted into the shadow ledger — NOT every top-level
+# dir under $HANDOFF_HOME. The fleet home holds 50+ unrelated project / coordination-chain
+# state dirs; iterating all of them made this advisory sweep ``mkdir -p <dir>/ledger-state``
+# (+ risk a spurious DEGRADED notification) inside EVERY one — cross-fleet filesystem pollution
+# for projects that never opted in (brief §1.2 P1-2). Fail-SAFE to EMPTY on ANY problem (missing
+# file / bad JSON / missing key / non-list / no python3): an empty list ⇒ the sweep no-ops
+# entirely (iterates nothing) — never a fall-back to the all-dirs scan we are removing.
+_shadow_projects() {
+  [ -f "$CONFIG" ] || return 0
+  python3 - "$CONFIG" 2>/dev/null <<'PY'
+import json, sys
+try:
+    projs = json.load(open(sys.argv[1])).get("ledger_shadow_projects", [])
+    if isinstance(projs, list):
+        for p in projs:
+            if isinstance(p, str) and p:
+                print(p)
+except Exception:
+    pass
+PY
+}
+
+echo "[ledger-sweep $(date '+%F %T')] begin"
+projects="$(_shadow_projects)"
+if [ -z "$projects" ]; then
+  echo "[ledger-sweep] no ledger_shadow_projects in $CONFIG — no-op (nothing opted into the shadow ledger)"
+  echo "[ledger-sweep $(date '+%F %T')] done"
+  exit 0
+fi
+printf '%s\n' "$projects" | while IFS= read -r proj; do
+  [ -n "$proj" ] || continue
+  out="$(_run_verify "$proj")"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "[ledger-sweep] $proj: verify --all failed/timeout (rc=$rc) — counted as DEGRADED signal"
+    _bump_and_maybe_notify "$proj" 1
+    continue
+  fi
+  if echo "$out" | grep -q '"any_degraded": *true'; then
+    echo "[ledger-sweep] $proj: any_degraded=true"
+    _bump_and_maybe_notify "$proj" 1
+  else
+    _bump_and_maybe_notify "$proj" 0
+  fi
+done
+echo "[ledger-sweep $(date '+%F %T')] done"

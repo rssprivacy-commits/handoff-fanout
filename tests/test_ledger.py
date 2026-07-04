@@ -264,39 +264,42 @@ def test_uncensused_kind_defaults_unverifiable(tmp_path: Path) -> None:
     assert report["kinds"]["totally.unknown.kind"]["state"] == ledger.STATE_UNVERIFIABLE
 
 
-# ─── P1-A/B/C (fix2 re-audit): watchdog.py/worktree.py/gc_singlepane.py/templates.py ──
-# reach several kinds through call sites that never pass ledger= (or never thread cfg
-# through), or through raw bash/AI-session writes — each must reclassify UNVERIFIABLE,
-# never OK, even on a perfectly clean round-trip through the (only) instrumented writer.
+# ─── 1b: watchdog.py/worktree.py/gc_singlepane.py's previously-uncovered call sites ──
+# now thread `ledger=`/`cfg` — the census reclassifies each of these 6 kinds COVERED
+# (docs/ledger-writer-census.md, 1b). A clean facade round-trip through the FIX site
+# (not just dump.py's happy path) now reports OK, proving the fix, not just the
+# classification flip.
 
 
-def test_queue_md_is_unverifiable_after_watchdog_reclassification(tmp_path: Path) -> None:
-    """P1-A: watchdog.py's degraded fan-in path (mode 3, watchdog.py:303) atomic_replace's
-    queue/<fan_in_task>.md directly with no ledger= kwarg — the census's original wide-scan
-    self-proof filtered by MODULE membership ("outside dump.py/spawn.py = 1b, doesn't
-    affect 1a scope") and missed that this call targets an already in-scope KIND."""
+def test_queue_md_is_covered_after_watchdog_1b_fix(tmp_path: Path) -> None:
+    """1b closed watchdog.py's degraded fan-in path (mode 3, `_dump_degraded_fan_in`) —
+    it now threads `ledger=_lref(cfg, project, fan_in_task, "queue.md")` through its
+    `atomic.atomic_replace` call, so `queue.md` has no remaining uncovered writer."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
-    assert "queue.md" in ledger.UNVERIFIABLE_KINDS
-    assert "queue.md" not in ledger.COVERED_KINDS
+    assert "queue.md" in ledger.COVERED_KINDS
+    assert "queue.md" not in ledger.UNVERIFIABLE_KINDS
     path = home / project / "queue" / f"{task}.md"
     atomic.atomic_replace(path, "v1", ledger=_ref(home, project, task, "queue.md"))
     report = ledger.verify(home, project, task)
     kind_report = report["kinds"]["queue.md"]
-    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["state"] == ledger.STATE_OK
     assert kind_report["extra"] == []
-    assert kind_report["uncovered_writers"]
 
 
-def test_queue_blocked_md_is_unverifiable_out_of_band_and_watchdog(tmp_path: Path) -> None:
-    """P1-B: templates.py:165/:176/:482 teaches the AI session to hand-write BLOCKED.md
-    (out-of-band, filename-level per census §1.2's out-of-band rule) — AND watchdog.py's
-    mode 5 orphan detector (watchdog.py:840) also write_with_fsync's it directly with no
-    ledger= kwarg. Either alone forces the whole kind UNVERIFIABLE; both hold here."""
+def test_queue_blocked_md_stays_unverifiable_on_the_one_remaining_out_of_band_writer(
+    tmp_path: Path,
+) -> None:
+    """1b closed watchdog.py's mode-5 orphan write (now threads `ledger=`) AND
+    retro_gate.py's bare `open(..., "a")` (now routes through `ledger_append_text()`).
+    templates.py's out-of-band instruction text (prose, not code) is unfixable in-scope,
+    so the kind stays UNVERIFIABLE on that ONE remaining writer — not the two it had
+    before 1b."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
     assert "queue.BLOCKED.md" in ledger.UNVERIFIABLE_KINDS
     assert "queue.BLOCKED.md" not in ledger.COVERED_KINDS
+    assert len(ledger.UNVERIFIABLE_KINDS["queue.BLOCKED.md"]) == 1
     path = home / project / "queue" / f"{task}.BLOCKED.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     ledger.ledger_write_text(path, "# blocked", ledger=_ref(home, project, task, "queue.BLOCKED.md"))
@@ -304,72 +307,65 @@ def test_queue_blocked_md_is_unverifiable_out_of_band_and_watchdog(tmp_path: Pat
     kind_report = report["kinds"]["queue.BLOCKED.md"]
     assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
     assert kind_report["extra"] == []
-    assert len(kind_report["uncovered_writers"]) >= 2  # templates.py AND watchdog.py
+    assert kind_report["uncovered_writers"]
 
 
-def test_ack_worktree_is_unverifiable_after_worktree_gc_reclassification(tmp_path: Path) -> None:
-    """P1-C: worktree.py's GC reclaim path (worktree.py:1387, :1410) bare
-    `.unlink(missing_ok=True)`'s the ack/<task>.worktree sidecar — never routed through
-    ledger_unlink(), an uncovered delete-writer for a kind whose create/update side IS
-    facade-instrumented (dump.py/spawn.py)."""
+def test_ack_worktree_is_covered_after_worktree_gc_1b_fix(tmp_path: Path) -> None:
+    """1b closed worktree.py's GC reclaim path — both call sites now route through
+    `ledger.ledger_unlink(..., ledger=_lref(cfg, proj, task, "ack.worktree"))`, so
+    `ack.worktree`'s delete side is no longer uncovered."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
-    assert "ack.worktree" in ledger.UNVERIFIABLE_KINDS
-    assert "ack.worktree" not in ledger.COVERED_KINDS
+    assert "ack.worktree" in ledger.COVERED_KINDS
+    assert "ack.worktree" not in ledger.UNVERIFIABLE_KINDS
     path = home / project / "ack" / f"{task}.worktree"
     atomic.atomic_replace(path, "v1", ledger=_ref(home, project, task, "ack.worktree"))
     report = ledger.verify(home, project, task)
     kind_report = report["kinds"]["ack.worktree"]
-    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["state"] == ledger.STATE_OK
     assert kind_report["extra"] == []
-    assert kind_report["uncovered_writers"]
 
 
-def test_queue_singlepane_is_unverifiable_after_gc_singlepane_reclassification(tmp_path: Path) -> None:
-    """P1-C: gc_singlepane.py's `_quarantine()` (gc_singlepane.py:211) `shutil.move`'s the
-    queue/<task>.singlepane sidecar into `_gc_quarantine/` (op=quarantine, the very op
-    ledger.py already reserves a constant for) — never routed through the facade."""
+def test_queue_singlepane_is_covered_after_gc_singlepane_1b_fix(tmp_path: Path) -> None:
+    """1b closed gc_singlepane.py's `_quarantine()` gap — it now calls the new
+    `ledger.ledger_quarantine()` facade (op=quarantine) instead of a bare `shutil.move`,
+    so `queue.singlepane` has no remaining uncovered writer."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
-    assert "queue.singlepane" in ledger.UNVERIFIABLE_KINDS
-    assert "queue.singlepane" not in ledger.COVERED_KINDS
+    assert "queue.singlepane" in ledger.COVERED_KINDS
+    assert "queue.singlepane" not in ledger.UNVERIFIABLE_KINDS
     path = home / project / "queue" / f"{task}.singlepane"
     path.parent.mkdir(parents=True, exist_ok=True)
     ledger.ledger_write_text(path, "v1", ledger=_ref(home, project, task, "queue.singlepane"))
     report = ledger.verify(home, project, task)
     kind_report = report["kinds"]["queue.singlepane"]
-    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["state"] == ledger.STATE_OK
     assert kind_report["extra"] == []
-    assert kind_report["uncovered_writers"]
 
 
-def test_batch_fanin_triggered_is_unverifiable_after_watchdog_reclassification(tmp_path: Path) -> None:
-    """P1-A: watchdog.py both bare-creates (mode 3, :219) and bare-deletes (mode 2, :180)
-    `_fanin_triggered` with no facade involved at all — even though the SAME kind IS
-    properly instrumented when created via dump.py's own trigger_fan_in_if_ready."""
+def test_batch_fanin_triggered_is_covered_after_watchdog_1b_fix(tmp_path: Path) -> None:
+    """1b closed BOTH of watchdog.py's `_fanin_triggered` call sites — mode 3's
+    `atomic_create` (:219) and mode 2's stale-heartbeat `.unlink()` (:180) both now
+    thread `ledger=_lref(cfg, project, batch_id, "batch.fanin_triggered")`."""
     home = tmp_path / "handoff"
     project, batch_id = "demo", "b1"
-    assert "batch.fanin_triggered" in ledger.UNVERIFIABLE_KINDS
-    assert "batch.fanin_triggered" not in ledger.COVERED_KINDS
+    assert "batch.fanin_triggered" in ledger.COVERED_KINDS
+    assert "batch.fanin_triggered" not in ledger.UNVERIFIABLE_KINDS
     path = home / project / "batches" / batch_id / "_fanin_triggered"
     atomic.atomic_create(path, ledger=_ref(home, project, batch_id, "batch.fanin_triggered"))
     report = ledger.verify(home, project, batch_id)
     kind_report = report["kinds"]["batch.fanin_triggered"]
-    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
+    assert kind_report["state"] == ledger.STATE_OK
     assert kind_report["extra"] == []
-    assert kind_report["uncovered_writers"]
 
 
-def test_batch_corrupted_and_fanin_env_are_unverifiable_after_watchdog_reclassification() -> None:
-    """P1-A: watchdog.py's own manifest precheck (watchdog.py:143) never threads `cfg`
-    through `dump.load_manifest`, so a corrupt-marker write there is silently unrecorded
-    (dump.py's own docstring on load_manifest already documents this — the kind was still
-    marked covered, inconsistent with AC-1); watchdog.py's degraded fan-in path
-    (watchdog.py:278) similarly calls `dump.write_role_env(...)` with no ledger= kwarg."""
+def test_batch_corrupted_and_fanin_env_are_covered_after_watchdog_1b_fix() -> None:
+    """1b closed both watchdog.py gaps: `scan_batch` now threads `cfg=cfg` into
+    `dump.load_manifest`, and `_dump_degraded_fan_in` now threads `ledger=` into its
+    `dump.write_role_env` call — both kinds have no remaining uncovered writer."""
     for kind in ("batch.corrupted", "batch.fanin_env"):
-        assert kind in ledger.UNVERIFIABLE_KINDS
-        assert kind not in ledger.COVERED_KINDS
-        assert ledger.UNVERIFIABLE_KINDS[kind]  # non-empty uncovered-writer note
+        assert kind in ledger.COVERED_KINDS
+        assert kind not in ledger.UNVERIFIABLE_KINDS
 
 
 # ─── P1-alpha/beta (fix3): instruction-text writers + a non-dump python module the ──
@@ -380,20 +376,20 @@ def test_batch_corrupted_and_fanin_env_are_unverifiable_after_watchdog_reclassif
 # whole kind UNVERIFIABLE, even on a perfectly clean facade round-trip.
 
 
-def test_queue_done_is_unverifiable_third_recurrence_of_the_same_defect_class(tmp_path: Path) -> None:
-    """P1-alpha: THREE independent uncovered writers for `queue.done` — (1) codex_audit.py
-    :2366-2377 succession_relay writes `done_path.write_text(...)` directly on every
-    coordinator handoff (a non-dump/spawn python module, not an out-of-band prose writer);
-    (2) templates.py:338 teaches the AI session a bare `touch .../{task}.done`; (3)
-    retro_gate.py:459 teaches the same on the blocked-retro give-up path. This is the
-    THIRD recurrence of "census's write-surface enumeration structurally blind to a
-    writer class" (fix2 was watchdog.py/worktree.py/gc_singlepane.py bare python
-    call-sites) — this time instruction-text writers AND a non-dump python module."""
+def test_queue_done_stays_unverifiable_on_the_two_remaining_out_of_band_writers(
+    tmp_path: Path,
+) -> None:
+    """1b closed codex_audit.py's succession_relay gap — it now routes
+    `done_path.write_text(...)` through `ledger.ledger_write_text(..., ledger=_lref(cfg,
+    project, predecessor_task, "queue.done"))`. The other two writers are out-of-band
+    instruction text (templates.py:338 / retro_gate.py:459 both teach a bare `touch`) —
+    prose, not code, unfixable in-scope — so `queue.done` stays UNVERIFIABLE on those
+    TWO remaining writers, down from three before 1b."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
     assert "queue.done" in ledger.UNVERIFIABLE_KINDS
     assert "queue.done" not in ledger.COVERED_KINDS
-    assert len(ledger.UNVERIFIABLE_KINDS["queue.done"]) >= 3
+    assert len(ledger.UNVERIFIABLE_KINDS["queue.done"]) == 2
     path = home / project / "queue" / f"{task}.done"
     path.parent.mkdir(parents=True, exist_ok=True)
     ledger.ledger_touch(path, ledger=_ref(home, project, task, "queue.done"))
@@ -1075,3 +1071,150 @@ def test_cli_probe_reports_failure_exit_code(tmp_path: Path, monkeypatch) -> Non
     (project_dir / "ledger-state").write_text("occupied", encoding="utf-8")
     rc = ledger.main(["probe", "--project", "demo"])
     assert rc == 1
+
+
+# ─── 1b: `handoff ledger verify --all` multi-task mode ───────────────────────────
+
+
+def test_enumerate_tasks_finds_task_with_live_sidecar(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    (home / project / "queue").mkdir(parents=True)
+    (home / project / "queue" / "t1.md").write_text("x", encoding="utf-8")
+    (home / project / "queue" / "t1.uri").write_text("x", encoding="utf-8")
+    assert ledger._enumerate_tasks(home, project) == {"t1"}
+
+
+def test_enumerate_tasks_excludes_task_whose_sidecars_were_all_gcd(tmp_path: Path) -> None:
+    """A task the ledger REMEMBERS (via a past event) but whose sidecars are all gone —
+    a legitimately GC'd task — must NOT be enumerated: --all scans on-disk breadcrumbs,
+    never replays the ledger to resurrect history (design §6 DoD)."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    ref = _ref(home, project, "gcd-task", "queue.md")
+    ledger.record(ref, home / project / "queue" / "gcd-task.md", op=ledger.OP_CREATE, content_hash="x")
+    ledger.record(ref, home / project / "queue" / "gcd-task.md", op=ledger.OP_DELETE, content_hash="x")
+    # no on-disk sidecar for gcd-task at all
+    assert ledger._enumerate_tasks(home, project) == set()
+
+
+def test_enumerate_tasks_includes_batch_id_and_sub_task_ids_excludes_batch_level_files(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    batch_dir = home / project / "batches" / "b1"
+    batch_dir.mkdir(parents=True)
+    (batch_dir / "manifest.json").write_text("{}", encoding="utf-8")
+    (batch_dir / "fan-in.env").write_text("x", encoding="utf-8")
+    (batch_dir / "_fanin_triggered").touch()
+    (batch_dir / "sub-a.done").write_text("x", encoding="utf-8")
+    (batch_dir / "sub-a.heartbeat").touch()
+    tasks = ledger._enumerate_tasks(home, project)
+    assert tasks == {"b1", "sub-a"}  # NOT "fan-in" (from fan-in.env) or "manifest" (from manifest.json)
+
+
+def test_enumerate_tasks_ignores_atomic_replace_temp_residue(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    queue_dir = home / project / "queue"
+    queue_dir.mkdir(parents=True)
+    (queue_dir / ".t1.md.tmp.12345.6789").write_text("x", encoding="utf-8")
+    assert ledger._enumerate_tasks(home, project) == set()
+
+
+def test_verify_all_reports_per_task_and_aggregates_summary_by_kind(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    for task in ("t1", "t2"):
+        path = home / project / "ack" / f"{task}.queued"
+        atomic.atomic_replace(path, "v1", ledger=_ref(home, project, task, "ack.queued"))
+
+    report = ledger.verify_all(home, project)
+
+    assert report["project"] == project
+    assert set(report["tasks"]) == {"t1", "t2"}
+    assert report["tasks"]["t1"]["kinds"]["ack.queued"]["state"] == ledger.STATE_OK
+    summary = report["summary"]["ack.queued"]
+    assert summary["tasks_seen"] == 2
+    assert summary["ok"] == 2
+    assert summary["degraded"] == 0
+    assert summary["any_degraded"] is False
+
+
+def test_verify_all_summary_flags_any_degraded_across_tasks(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    # t1: clean covered kind -> OK
+    atomic.atomic_replace(
+        home / project / "ack" / "t1.queued", "v1", ledger=_ref(home, project, "t1", "ack.queued")
+    )
+    # t2: discoverable via a live queue.md sidecar, but its ack.queued kind is DEGRADED —
+    # the ledger claims a content it never actually landed (the file is missing on disk).
+    atomic.atomic_replace(
+        home / project / "queue" / "t2.md", "v1", ledger=_ref(home, project, "t2", "queue.md")
+    )
+    ledger.record(
+        _ref(home, project, "t2", "ack.queued"),
+        home / project / "ack" / "t2.queued",
+        op=ledger.OP_CREATE,
+        content_hash="deadbeef",
+    )
+    (home / project / "ack").mkdir(parents=True, exist_ok=True)
+
+    report = ledger.verify_all(home, project)
+
+    assert report["tasks"]["t2"]["kinds"]["ack.queued"]["state"] == ledger.STATE_DEGRADED
+    summary = report["summary"]["ack.queued"]
+    assert summary["tasks_seen"] == 2
+    assert summary["ok"] == 1
+    assert summary["degraded"] == 1
+    assert summary["any_degraded"] is True
+
+
+def test_write_verify_latest_persists_readable_json(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    atomic.atomic_replace(
+        home / project / "ack" / "t1.queued", "v1", ledger=_ref(home, project, "t1", "ack.queued")
+    )
+    report = ledger.verify_all(home, project)
+
+    path = ledger.write_verify_latest(home, project, report)
+
+    assert path == home / project / "ledger-state" / "verify-latest.json"
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    assert loaded["project"] == project
+    assert loaded["tasks"]["t1"]["kinds"]["ack.queued"]["state"] == ledger.STATE_OK
+    # no leftover temp residue from the hand-rolled atomic write
+    assert not list(path.parent.glob(".*.tmp.*"))
+
+
+def test_cli_verify_all_writes_verify_latest_and_prints_json(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    home = tmp_path / "handoff"
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    project = "demo"
+    atomic.atomic_replace(
+        home / project / "ack" / "t1.queued", "v1", ledger=_ref(home, project, "t1", "ack.queued")
+    )
+
+    rc = ledger.main(["verify", "--project", project, "--all"])
+
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert set(out["tasks"]) == {"t1"}
+    assert (home / project / "ledger-state" / "verify-latest.json").exists()
+
+
+def test_cli_verify_task_and_all_are_mutually_exclusive() -> None:
+    with pytest.raises(SystemExit):
+        ledger._build_parser().parse_args(
+            ["verify", "--project", "demo", "--task", "t1", "--all"]
+        )
+
+
+def test_cli_verify_requires_task_or_all() -> None:
+    with pytest.raises(SystemExit):
+        ledger._build_parser().parse_args(["verify", "--project", "demo"])

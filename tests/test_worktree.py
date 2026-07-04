@@ -849,3 +849,43 @@ def test_gc_source_fallback_when_predecessor_gone(home, tmp_path):
     assert recs[0]["source"] == proj  # fell back to the main repo
     wt.gc(cfg, "proj", execute=True)
     assert not r.spawn_workspace.exists()  # reclaimed, not leaked
+
+
+def test_gc_records_ledger_delete_for_ack_worktree_sidecar(home, tmp_path):
+    """docs/ledger-writer-census.md §1.1a ``ack.worktree`` fix: GC's real removal path
+    (a freshly-created, clean+published, non-live worktree — the ``removed=True`` branch)
+    now routes its ``ack/<task>.worktree`` sidecar cleanup through ``ledger_unlink()``
+    instead of a bare ``.unlink(missing_ok=True)``."""
+    bare, ws = _bare_and_clone(tmp_path)
+    cfg = _cfg(home, worktree_link_venv=False, ledger_shadow_projects=["proj"])
+    r = wt.create_worktree(source_workspace=ws, project="proj", task="t1", cfg=cfg, mode=wt.MODE_ON)
+    assert r.status == wt.ST_CREATED
+    # create_worktree() doesn't write the ack/<task>.worktree sidecar itself — the
+    # dump/spawn caller does, on a real dispatch (mirrors test_gc_source_fallback_when_
+    # predecessor_gone's harness).
+    ack = home / "proj" / "ack"
+    ack.mkdir(parents=True, exist_ok=True)
+    (ack / "t1.worktree").write_text(
+        json.dumps(
+            {
+                "status": "created",
+                "path": str(r.spawn_workspace),
+                "branch": r.branch,
+                "integration_branch": r.integration_branch,
+                "linked": r.linked,
+                "source_workspace": str(ws),
+            }
+        )
+    )
+
+    wt.gc(cfg, "proj", execute=True)
+
+    assert not r.spawn_workspace.exists(), "clean+published worktree with no live heartbeat is reclaimed"
+    from handoff_fanout import ledger
+
+    events = ledger.tail(home, "proj", 50)
+    ack_events = [e for e in events if e["kind"] == "ack.worktree"]
+    assert ack_events, "expected a ledger event for the reclaimed ack/t1.worktree sidecar"
+    assert ack_events[-1]["op"] == ledger.OP_DELETE
+    assert ack_events[-1]["task"] == "t1"
+    assert ack_events[-1]["writer"] == "worktree.py"

@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from handoff_fanout import gc_singlepane as gc
+from handoff_fanout import ledger
 
 
 def _make_sidecar(home: Path, project: str, task: str, *, role="supervisor_succession",
@@ -240,3 +241,31 @@ def test_canonical_deleted_workspace_silent(tmp_path, capsys):
     recs = gc.find_gc_candidates(tmp_path, live_titles=[], retention_days=1.0)
     assert recs[0]["workspace"] is None
     assert "outside the canonical" not in capsys.readouterr().err, "canonical-but-deleted must NOT warn"
+
+
+# ─── 1b: quarantine records a ledger event for the sidecar, NEVER the workspace payload ──
+
+
+def test_main_execute_records_quarantine_ledger_event_sidecar_only(tmp_path, monkeypatch):
+    """docs/ledger-writer-census.md §1.1 ``queue.singlepane`` fix: a real ``--execute`` run
+    with the project opted into ``ledger_shadow_projects`` must record an ``op=quarantine``
+    event for the sidecar — and NOTHING for the paired ``.handoff.code-workspace`` payload
+    (census §1.2 excludes it from the ledger entirely)."""
+    monkeypatch.setenv("HANDOFF_HOME", str(tmp_path))
+    (tmp_path / "config.json").write_text(json.dumps({"ledger_shadow_projects": ["proj"]}))
+    sp = _make_sidecar(tmp_path, "proj", "coord-12", age_days=5.0, with_ws=True)
+    ws = tmp_path / "proj" / "singlepane" / "coord-12.handoff.code-workspace"
+    monkeypatch.setattr(gc, "_live_code_window_titles", lambda: [])
+
+    rc = gc.main(["--project", "proj", "--execute"])
+
+    assert rc == 0
+    assert not sp.exists() and not ws.exists()
+    events = ledger.tail(tmp_path, "proj", 50)
+    sidecar_events = [e for e in events if e["kind"] == "queue.singlepane"]
+    assert len(sidecar_events) == 1
+    assert sidecar_events[0]["op"] == ledger.OP_QUARANTINE
+    assert sidecar_events[0]["task"] == "coord-12"
+    assert sidecar_events[0]["writer"] == "gc_singlepane.py"
+    # the workspace payload file must never appear in the ledger at all
+    assert not any("handoff.code-workspace" in (e.get("sidecar_relpath") or "") for e in events)

@@ -30,12 +30,30 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
 import sys
 import time
 from pathlib import Path
 
 from handoff_fanout import config as _config
+from handoff_fanout import ledger as _ledger
+
+# ─── HF-v2 Phase 1b event ledger (additive shadow observer, C0 boundary) ────────
+#
+# ``docs/ledger-writer-census.md`` §1.1 — GC quarantine's ``shutil.move`` was the census's
+# ``queue.singlepane`` uncovered-writer finding (op=quarantine). Mirrors dump.py's own
+# ``_lref`` (same signature/semantics).
+
+
+def _lref(cfg: _config.Config | None, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
+    # ``cfg is None`` ⇒ ``main``'s DEFENSIVE ``_config.load()`` swallowed a config error
+    # unrelated to the ledger (e.g. a malformed ``baseline_hooks`` entry → ``KeyError``) — the
+    # shadow observer stays silent-OFF, never crashing this safety-critical GC path.
+    if cfg is None or not cfg.ledger_enabled_for(project):
+        return None
+    if not _ledger.is_spool_ready_cached(cfg.home, project):
+        return None
+    return _ledger.LedgerWrite(home=cfg.home, project=project, task=task, kind=kind, writer="gc_singlepane.py")
+
 
 # VS Code's Quartz ``kCGWindowOwnerName`` is "Code"; include common variants defensively.
 _CODE_OWNER_NAMES = {"Code", "Code - Insiders", "Visual Studio Code", "Electron"}
@@ -199,16 +217,22 @@ def find_gc_candidates(
     return out
 
 
-def _quarantine(root: Path, path: Path, stamp: str) -> Path:
+def _quarantine(
+    root: Path, path: Path, stamp: str, *, ledger: _ledger.LedgerWrite | None = None
+) -> Path:
     """Move ``path`` under ``<home>/_gc_quarantine/<stamp>/`` preserving its path relative to
-    ``root`` (so a mistaken GC is restorable by reversing the move). Returns the new location."""
+    ``root`` (so a mistaken GC is restorable by reversing the move). Returns the new location.
+
+    ``ledger`` (HF-v2 Phase 1b): only the caller knows whether ``path`` is the
+    ``queue.singlepane`` sidecar (a censused kind) or its paired
+    ``.handoff.code-workspace`` payload (census §1.2 exclusion) — passed ``None`` for
+    the latter, exactly like ``ledger_unlink``'s call sites for that same exclusion."""
     try:
         rel = path.relative_to(root)
     except ValueError:
         rel = Path(path.name)
     dest = root / "_gc_quarantine" / stamp / rel
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(path), str(dest))
+    _ledger.ledger_quarantine(path, dest, ledger=ledger)
     return dest
 
 
@@ -243,6 +267,16 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     root = _config.home_dir()
+    # Ledger gate config loaded DEFENSIVELY: the ledger is a shadow observer that must NEVER
+    # affect/block the main flow (design core invariant). A config.json problem UNRELATED to the
+    # ledger (e.g. a malformed ``baseline_hooks`` entry → ``KeyError`` in ``config.load``) must
+    # degrade to "ledger off" here, not crash this safety-critical GC tool — which runs (default
+    # dry-run) even when the ledger is disabled for the project. ``home_dir()`` above is the
+    # byte-identical pre-1b main-path home resolver (bare env + expanduser, never raises).
+    try:
+        cfg = _config.load()
+    except Exception:
+        cfg = None
     live = _live_code_window_titles()
     if live is None:
         print(
@@ -274,12 +308,18 @@ def main(argv: list[str] | None = None) -> int:
     stamp = time.strftime("gc-%Y%m%dT%H%M%S", time.gmtime())
     moved = 0
     for rec in candidates:
-        files = [rec["sidecar"]] + ([rec["workspace"]] if rec["workspace"] else [])
-        for f in files:
+        # Only the sidecar is the censused ``queue.singlepane`` kind (docs/ledger-writer-
+        # census.md §1.2 excludes the paired ``.handoff.code-workspace`` payload from the
+        # ledger entirely — it is an editor payload, not a protocol sidecar).
+        files = [(rec["sidecar"], "queue.singlepane")] + (
+            [(rec["workspace"], None)] if rec["workspace"] else []
+        )
+        for f, kind in files:
             verb = "quarantine" if args.execute else "would quarantine"
             print(f"  {verb} {rec['project']}/{rec['task']} ({rec['reason']}): {f}")
             if args.execute:
-                _quarantine(root, f, stamp)
+                ledger = _lref(cfg, rec["project"], rec["task"], kind) if kind else None
+                _quarantine(root, f, stamp, ledger=ledger)
             moved += 1
 
     verb = "quarantined" if args.execute else "would quarantine"
