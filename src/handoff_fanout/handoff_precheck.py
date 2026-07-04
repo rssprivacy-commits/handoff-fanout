@@ -439,8 +439,24 @@ def _cwd_matches_known_other_project(project: str, home: Path) -> str | None:
     misrouting (see :func:`load_task_context`'s v5 comment on why no signal at
     call time can prove intent) — so it changes ONLY the log line, never the
     resolution actually returned.
+
+    R7 (post cross-vendor audit — codex, final pre-merge round-up review):
+    NEVER raises. ``Path.cwd()`` (``os.getcwd()``) raises ``FileNotFoundError``
+    (an ``OSError`` subclass) if the process's current working directory has
+    been deleted or is otherwise unreachable — a real, if rare, condition (a
+    directory removed out from under a long-lived shell/session). This
+    function is a purely observational cross-check on the already-successful
+    ``own``-bucket branch of :func:`load_task_context`; letting a cwd lookup
+    failure propagate would turn a call that should cleanly resolve from the
+    session cache into a hard crash. Degrade to ``None`` (the same "nothing
+    suspicious found" result as a genuine non-match) — the caller falls back
+    to its existing plain INFO log, never the escalated WARN, which is the
+    correct read: an unreadable cwd carries no evidence either way.
     """
-    cwd_name = Path.cwd().name
+    try:
+        cwd_name = Path.cwd().name
+    except OSError:
+        return None
     if cwd_name == project:
         return None
     if cwd_name in _candidate_projects(home):

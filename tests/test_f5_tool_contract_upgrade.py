@@ -723,6 +723,48 @@ def test_load_task_context_own_session_unrelated_cwd_still_only_logs_info(
     assert "task-context-cross-project-own-hit" not in err
 
 
+def test_cwd_matches_known_other_project_oserror_degrades_to_info_log(
+    handoff_home, tmp_path, monkeypatch, capsys
+):
+    """R7 (post cross-vendor audit — codex, final pre-merge round-up review):
+    ``Path.cwd()`` (``os.getcwd()``) raises ``FileNotFoundError`` (an
+    ``OSError`` subclass) if the process's cwd has been deleted or is
+    otherwise unreachable. ``_cwd_matches_known_other_project`` is a purely
+    observational cross-check on an already-successful ``own``-bucket hit —
+    a cwd lookup failure there must degrade to "no signal" (``None``), never
+    propagate and crash a call that would otherwise cleanly resolve from the
+    session cache."""
+    ws = tmp_path / "ws-r7-cwd-oserror"
+    ws.mkdir()
+    # A real, already-known "other" project directory exists — if the OSError
+    # guard were missing/broken and cwd() somehow still resolved to this name,
+    # the WARN would fire instead. Its presence here proves the assertions
+    # below exercise the OSError path, not just "cwd didn't match anything".
+    other_project = "other-known-project-r7"
+    (handoff_home / other_project).mkdir()
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-r7")
+    handoff_precheck.write_task_context(TASK, PROJECT, ws)
+
+    def _boom():
+        raise OSError("[Errno 2] No such file or directory (deleted cwd)")
+
+    monkeypatch.setattr(handoff_precheck.Path, "cwd", _boom)
+
+    # Routing is UNCHANGED — still resolves the session-confirmed cache hit,
+    # never raises and never falls back to None.
+    assert handoff_precheck.load_task_context(TASK) == (PROJECT, ws)
+
+    err = capsys.readouterr().err
+    # Degrades to the routine INFO line (the same one an unrelated/non-
+    # matching cwd would print) — NOT the escalated WARN, which itself calls
+    # ``Path.cwd()`` again to render its message and so must never be reached
+    # down this path.
+    assert "task-context-resolved" in err
+    assert "via=session" in err
+    assert "task-context-cross-project-own-hit" not in err
+
+
 def test_cross_project_same_task_slug_does_not_clobber(handoff_home, tmp_path, capsys):
     """Reviewer-flagged core fix: two DIFFERENT projects using the IDENTICAL task
     slug must NOT silently overwrite each other's cache, and a later omitted-args
