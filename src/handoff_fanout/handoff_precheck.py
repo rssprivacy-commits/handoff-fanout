@@ -235,6 +235,27 @@ def precheck_dir(project: str) -> Path:
 #     workspace.exists() staleness check alone would NOT catch it) would still be
 #     trusted as current — the same "silently trust an old resolution" risk class
 #     as the cross-project collision, just via staleness instead of ambiguity.
+#
+# v4 (post R4 external review — gemini, "Cross-Project Context Bleed"): the v3
+# "exactly one project has a live cache → trust it" rule has a gap the v2 fix
+# didn't cover — TIME-STAGGERED collision. v2/v3 only detect ambiguity when TWO
+# caches for the same slug already coexist; if project A's chain wrote its cache
+# and project B's chain LATER calls an omitted-args command for the SAME slug
+# BEFORE B has written its own cache, the scan sees exactly A's one entry, calls
+# it unambiguous, and silently routes B's command into A's workspace. Fixed by
+# adding a SECOND signal beyond cache *count*: cache *ownership*, via the real
+# per-session id every Claude Code invocation already carries
+# (``CLAUDE_CODE_SESSION_ID`` / :func:`resolve_session_id`). ``write_task_context``
+# now records the writer's session id; ``load_task_context`` partitions candidates
+# into "own" (same real session — trusted, generous TTL), "positively foreign"
+# (a DIFFERENT real session — excluded outright, at any age: this fully closes the
+# hole for the realistic case where both sides are actual Claude Code sessions),
+# and "unknown" (no real session id on one/both sides — the pre-v4 heuristic,
+# narrowed to a much shorter TTL since it is the only remaining population that
+# still carries the original collision risk). Every auto-resolution is also now
+# logged unconditionally (:func:`_log_context_resolved`) so even the residual
+# "unknown" window is observable, not silent. See ``load_task_context``'s own
+# docstring for the full bucket rules.
 def context_dir(project: str) -> Path:
     """Per-project directory for the --task context cache."""
     return _config.home_dir() / project / "context"
@@ -248,8 +269,55 @@ def _task_context_path(project: str, task: str) -> Path:
 # as absent. 24h: generous enough to cover a single audit-collection session for one
 # task (precheck -> audit-run -> N re-audits -> audit-disposition x M ->
 # audit-close can span a full workday with breaks) while still bounding how long a
-# stale/leftover cache can silently keep steering omitted-args calls.
+# stale/leftover cache can silently keep steering omitted-args calls. Applies ONLY
+# to a resolution CONFIRMED to belong to the caller's own real Claude Code session
+# (see v4 comment on ``load_task_context`` below) — the unconfirmed heuristic path
+# uses the much shorter :data:`TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS`.
 TASK_CONTEXT_TTL_SECONDS = 24 * 60 * 60
+
+# v4 (post R4 external review — "time-staggered cross-project collision" / Cross-
+# Project Context Bleed, see load_task_context): when a resolution CANNOT be
+# confirmed as the caller's own via a real per-session id (either side lacks
+# ``CLAUDE_CODE_SESSION_ID`` and fell back to the cwd-derived fingerprint — which
+# the whole point of this feature is to let DIFFER between precheck's cwd and a
+# later chained command's cwd, so it can never confirm identity), the resolution
+# falls back to the pre-v4 task-slug-only heuristic. That heuristic cannot tell
+# "genuinely ours" from "some other, unrelated chain that happens to reuse the
+# same task slug", so its trust window is bounded far more tightly than the
+# confirmed-session TTL above: minutes, not a workday. This does not need to cover
+# a whole audit-collection session — only genuinely back-to-back commands typed by
+# hand in one sitting outside Claude Code (tests / bare-shell / CI use this path
+# exclusively, since none of them set ``CLAUDE_CODE_SESSION_ID``).
+TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS = 15 * 60
+
+
+def _age_seconds(written_at: datetime) -> float:
+    return (datetime.now(UTC) - written_at).total_seconds()
+
+
+def _warn_context_expired(project: str, task: str, age_seconds: float, ttl_seconds: float) -> None:
+    sys.stderr.write(
+        f"WARN task-context-expired: {project}/{task} context cache is "
+        f"{age_seconds / 3600:.2f}h old (TTL {ttl_seconds / 3600:.2f}h) "
+        "— ignoring; pass --project/--workspace explicitly or re-run precheck\n"
+    )
+
+
+def _log_context_resolved(task: str, project: str, workspace: Path, via: str) -> None:
+    """v4: UNCONDITIONAL observability line for every auto-resolved (omitted
+    --project/--workspace) context-cache hit. This does not, by itself, prevent a
+    wrong resolution — it makes one OBSERVABLE (in the caller's own terminal / logs)
+    instead of a purely silent cross-project redirect, which is what let the R4
+    external review's "Cross-Project Context Bleed" scenario go undetected: the
+    misrouted command would otherwise print nothing distinguishing it from a normal
+    cwd-default run. ``via`` is ``"session"`` (confirmed via a matching real
+    Claude Code session id — the strong, v4-hardened path) or ``"slug-heuristic"``
+    (the pre-v4 fallback path, only reachable when session ids are unavailable).
+    """
+    sys.stderr.write(
+        f"INFO task-context-resolved: {task} -> project={project} workspace={workspace} "
+        f"(via={via})\n"
+    )
 
 
 def write_task_context(task: str, project: str, workspace: Path) -> None:
@@ -260,24 +328,36 @@ def write_task_context(task: str, project: str, workspace: Path) -> None:
     ``append_dispositions_batch``'s write-side locking convention, so two racing
     writers for the SAME (project, task) serialize instead of leaving "whose value
     wins" to raw filesystem-write-timing.
+
+    v4: also records the writer's own :func:`resolve_session_id` (``session_id`` +
+    ``session_id_kind``) so a later read (:func:`load_task_context`) can tell
+    whether a candidate cache was written by the SAME real Claude Code session
+    doing the reading — the fix for the R4-flagged time-staggered cross-project
+    collision. Best-effort like the rest of this function: if session resolution
+    somehow raises, the cache write still proceeds without the session fields
+    (degrading gracefully to the pre-v4 slug-only heuristic on read, never failing
+    the write).
     """
+    try:
+        session_id, session_id_kind = resolve_session_id()
+    except Exception:  # pragma: no cover - resolve_session_id has no known raise path
+        session_id, session_id_kind = None, None
     lock_path = locks_dir(project) / f"{task}.context.lock"
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with atomic.acquire_dir_lock(lock_path, retries=5, wait_seconds=0.2):
+            payload = {
+                "task": task,
+                "project": project,
+                "workspace": str(workspace),
+                "written_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            }
+            if session_id is not None:
+                payload["session_id"] = session_id
+                payload["session_id_kind"] = session_id_kind
             atomic.atomic_replace(
                 _task_context_path(project, task),
-                json.dumps(
-                    {
-                        "task": task,
-                        "project": project,
-                        "workspace": str(workspace),
-                        "written_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                + "\n",
+                json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
             )
     except (OSError, atomic.LockAcquisitionError):
         pass
@@ -299,12 +379,21 @@ def _candidate_projects(home: Path) -> list[str]:
     )
 
 
-def _load_one_task_context(project: str, task: str) -> tuple[str, Path] | None:
-    """Read + validate ``home/<project>/context/<task>.json``, or ``None`` on any
-    absent / corrupt / mismatched / expired / stale file. NEVER raises. Read-only —
+def _parse_context_record(project: str, task: str) -> dict | None:
+    """Read + schema-validate ``home/<project>/context/<task>.json`` into a raw
+    record dict, or ``None`` on any absent / corrupt / mismatched / vanished-
+    workspace file. NEVER raises. Deliberately does NOT apply any TTL — staleness
+    means different things to different callers (:func:`_load_one_task_context`
+    uses the confirmed-session TTL; :func:`load_task_context`'s scan applies TTL
+    per-record depending on session confirmation — see its v4 comment), so this
+    function hands back ``written_at`` and lets each caller decide. Read-only —
     deliberately NOT lock-guarded (mirrors ``load_dispositions`` having none while
     its writer does): ``atomic_replace`` already guarantees a reader never observes
-    a torn/partial file, so there is nothing an extra read-side lock would add."""
+    a torn/partial file, so there is nothing an extra read-side lock would add.
+
+    Returns ``{"workspace": Path, "written_at": datetime (tz-aware),
+    "session_id": str | None, "session_id_kind": str | None}``.
+    """
     try:
         data = json.loads(_task_context_path(project, task).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -331,52 +420,146 @@ def _load_one_task_context(project: str, task: str) -> tuple[str, Path] | None:
         return None
     if written_at.tzinfo is None:
         written_at = written_at.replace(tzinfo=UTC)
-    age_seconds = (datetime.now(UTC) - written_at).total_seconds()
-    if age_seconds < 0 or age_seconds > TASK_CONTEXT_TTL_SECONDS:
-        sys.stderr.write(
-            f"WARN task-context-expired: {project}/{task} context cache is "
-            f"{age_seconds / 3600:.1f}h old (TTL {TASK_CONTEXT_TTL_SECONDS / 3600:.0f}h) "
-            "— ignoring; pass --project/--workspace explicitly or re-run precheck\n"
-        )
-        return None
     workspace = Path(workspace_raw)
     if not workspace.exists():
         return None
-    return project, workspace
+    session_id = data.get("session_id")
+    session_id_kind = data.get("session_id_kind")
+    return {
+        "workspace": workspace,
+        "written_at": written_at,
+        "session_id": session_id if isinstance(session_id, str) else None,
+        "session_id_kind": session_id_kind if isinstance(session_id_kind, str) else None,
+    }
+
+
+def _load_one_task_context(project: str, task: str) -> tuple[str, Path] | None:
+    """Read + validate ``home/<project>/context/<task>.json``, or ``None`` on any
+    absent / corrupt / mismatched / expired / stale file. Applies the generous
+    confirmed-session TTL (:data:`TASK_CONTEXT_TTL_SECONDS`) — this single-project
+    lookup is used where the caller already knows ``project`` out-of-band (tests,
+    ``prune``), so there is no cross-project ambiguity to worry about; only
+    staleness."""
+    rec = _parse_context_record(project, task)
+    if rec is None:
+        return None
+    age_seconds = _age_seconds(rec["written_at"])
+    if age_seconds < 0 or age_seconds > TASK_CONTEXT_TTL_SECONDS:
+        _warn_context_expired(project, task, age_seconds, TASK_CONTEXT_TTL_SECONDS)
+        return None
+    return project, rec["workspace"]
 
 
 def load_task_context(task: str) -> tuple[str, Path] | None:
     """Look up the cached (project, workspace) pair for ``task`` WITHOUT already
     knowing ``project`` — that's the whole point (see module comment above).
 
-    Scans every project's OWN ``context/<task>.json`` (never a shared/global file,
-    so two different projects' caches can never physically collide) and returns a
-    match ONLY when EXACTLY ONE project has a live (non-expired) one. Zero matches
-    → ``None`` (no cache — the pre-existing behaviour). TWO OR MORE matches → also
-    ``None`` (+ a loud WARN naming the colliding projects): that means two
-    independent chains raced the same task slug in different projects, a genuine
-    ambiguity this function REFUSES to guess through (the fix for the reviewed
-    collision: silently picking either would risk writing one project's audit
-    findings into the other's workspace). Either way the caller falls straight
-    through to its own pre-existing cwd-default resolution, which is always safe.
+    v4 (post R4 external review — "Cross-Project Context Bleed" / time-staggered
+    collision): the v3 design ("exactly one project has a live cache → trust it,
+    two-or-more → refuse") has a gap independent reviewer (gemini) proved real: it
+    only detects ambiguity when TWO caches already coexist. If project A's chain
+    has already run ``precheck`` (writing A's cache) and project B's chain LATER
+    calls e.g. ``audit-run --task <same-slug>`` with omitted args BEFORE B has
+    written its own cache, the scan finds exactly A's one entry, calls it
+    unambiguous, and silently routes B's command into A's workspace — a genuine
+    cross-project write, not merely a missed convenience.
+
+    The fix adds a SECOND signal beyond "how many projects have a cache for this
+    slug": WHO wrote each cache, via the real per-session id every Claude Code
+    invocation already carries (``CLAUDE_CODE_SESSION_ID`` — see
+    :func:`resolve_session_id`, and ``write_task_context`` which now records it).
+    Three buckets, each project's cache falls into exactly one:
+
+      * **own** — both the write and this read have a REAL Claude Code session id
+        (``session_id_kind == "claude-uuid"``, not the cwd-derived fallback
+        fingerprint) AND they're equal, i.e. the SAME session wrote it. Trusted
+        under the generous :data:`TASK_CONTEXT_TTL_SECONDS` (a chain may span a
+        workday). Exactly one ``own`` match → returned immediately, regardless of
+        how many OTHER (foreign / unknown) caches exist for the same slug — a
+        confirmed-own match is not ambiguous just because strangers share the
+        slug. Two-or-more ``own`` matches (rare: one session touched >1 project
+        under the same slug) → refuse, loudly.
+      * **positively foreign** — both sides have a real session id and they
+        DIFFER: this is definitive proof the cache belongs to a DIFFERENT,
+        unrelated Claude Code session. EXCLUDED outright, at ANY age — this is
+        exactly the scenario the R4 review flagged, and it is now impossible for
+        the realistic case where both the writer and the reader are actual Claude
+        Code sessions (the overwhelming majority of real invocations of this
+        engine, which exists specifically to orchestrate Claude Code sessions).
+      * **unknown** — session comparison is INCONCLUSIVE (either side lacks a real
+        session id and fell back to the cwd-derived fingerprint — expected to
+        differ between precheck's cwd and a later chained command's cwd by
+        design, so it can neither confirm nor refute ownership). This is the
+        pre-v4 task-slug-only heuristic, preserved for callers where no real
+        session id is available (bare-shell / manual / test invocations — the
+        ONLY population that still carries the original collision risk), but now
+        bounded by the far shorter :data:`TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS`
+        instead of the workday-long TTL. Exactly one ``unknown`` match (and zero
+        ``own`` matches) → returned; two-or-more → refuse (the pre-v4 collision
+        detection, unchanged for this narrower population).
+
+    Zero matches in any bucket → ``None`` (no cache — the pre-existing
+    behaviour). Every successful auto-resolution — either bucket — is logged via
+    :func:`_log_context_resolved` (unconditional stderr line) so a silent
+    cross-project redirect can never again go unobserved even in the remaining
+    residual (``unknown``) window. Any refusal path falls straight through to the
+    caller's own pre-existing cwd-default resolution, which is always safe.
     """
     home = _config.home_dir()
-    matches = [
-        (project, result)
+    caller_session_id, caller_session_kind = resolve_session_id()
+    raw = [
+        (project, rec)
         for project in _candidate_projects(home)
-        if (result := _load_one_task_context(project, task)) is not None
+        if (rec := _parse_context_record(project, task)) is not None
     ]
-    if len(matches) > 1:
-        colliding = ", ".join(p for p, _ in matches)
+    if not raw:
+        return None
+
+    own: list[tuple[str, dict]] = []
+    unknown: list[tuple[str, dict]] = []
+    for project, rec in raw:
+        both_real = caller_session_kind == "claude-uuid" and rec["session_id_kind"] == "claude-uuid"
+        age_seconds = _age_seconds(rec["written_at"])
+        if both_real:
+            if rec["session_id"] == caller_session_id:
+                if 0 <= age_seconds <= TASK_CONTEXT_TTL_SECONDS:
+                    own.append((project, rec))
+                else:
+                    _warn_context_expired(project, task, age_seconds, TASK_CONTEXT_TTL_SECONDS)
+            # else: positively foreign session — excluded outright (see docstring).
+            continue
+        if 0 <= age_seconds <= TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS:
+            unknown.append((project, rec))
+        else:
+            _warn_context_expired(project, task, age_seconds, TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS)
+
+    if len(own) > 1:
+        colliding = ", ".join(p for p, _ in own)
+        sys.stderr.write(
+            f"WARN task-context-collision: task {task!r} has a live, SESSION-CONFIRMED "
+            f"context cache in {len(own)} DIFFERENT projects ({colliding}) within this "
+            "same Claude Code session — refusing to guess which one; pass "
+            "--project/--workspace explicitly\n"
+        )
+        return None
+    if len(own) == 1:
+        project, rec = own[0]
+        _log_context_resolved(task, project, rec["workspace"], via="session")
+        return project, rec["workspace"]
+
+    if len(unknown) > 1:
+        colliding = ", ".join(p for p, _ in unknown)
         sys.stderr.write(
             f"WARN task-context-collision: task {task!r} has a live context cache in "
-            f"{len(matches)} DIFFERENT projects ({colliding}) — refusing to guess which "
+            f"{len(unknown)} DIFFERENT projects ({colliding}) — refusing to guess which "
             "one; pass --project/--workspace explicitly\n"
         )
         return None
-    if len(matches) != 1:
-        return None
-    return matches[0][1]
+    if len(unknown) == 1:
+        project, rec = unknown[0]
+        _log_context_resolved(task, project, rec["workspace"], via="slug-heuristic")
+        return project, rec["workspace"]
+    return None
 
 
 # ─── §7.8 session fingerprint ───────────────────────────────────────────────

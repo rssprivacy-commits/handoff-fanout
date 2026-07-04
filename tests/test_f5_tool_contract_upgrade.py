@@ -248,10 +248,18 @@ def test_load_task_context_expired_past_ttl_returns_none(handoff_home, workspace
 
 
 def test_load_task_context_just_under_ttl_is_used(handoff_home, workspace):
+    # v4: this test has NO real CLAUDE_CODE_SESSION_ID set (pytest env), so it
+    # exercises the "unknown" (session-inconclusive) bucket exclusively — the same
+    # bucket every other test in this module without an explicit session-id
+    # monkeypatch exercises. That bucket's TTL is the SHORT
+    # TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS (see load_task_context's v4 docstring),
+    # not the workday-long TASK_CONTEXT_TTL_SECONDS a session-CONFIRMED match gets
+    # (covered separately below by the session-scoped tests).
     path = handoff_precheck._task_context_path(PROJECT, TASK)
     path.parent.mkdir(parents=True, exist_ok=True)
     fresh_ts = (
-        datetime.now(UTC) - timedelta(seconds=handoff_precheck.TASK_CONTEXT_TTL_SECONDS - 60)
+        datetime.now(UTC)
+        - timedelta(seconds=handoff_precheck.TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS - 30)
     ).isoformat(timespec="seconds")
     path.write_text(
         json.dumps(
@@ -273,6 +281,153 @@ def test_load_task_context_missing_written_at_returns_none(handoff_home, workspa
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"task": TASK, "project": PROJECT, "workspace": str(workspace)}))
     assert handoff_precheck.load_task_context(TASK) is None
+
+
+# ─── v4 (R4 external review — gemini "Cross-Project Context Bleed" / time-
+# staggered collision): session-scoped ownership fix ─────────────────────────
+
+
+def test_write_task_context_records_session_id(handoff_home, workspace, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-alpha")
+    handoff_precheck.write_task_context(TASK, PROJECT, workspace)
+    raw = json.loads(handoff_precheck._task_context_path(PROJECT, TASK).read_text())
+    assert raw["session_id"] == "session-alpha"
+    assert raw["session_id_kind"] == "claude-uuid"
+
+
+def test_load_task_context_own_session_confirmed_and_trusted_full_ttl(
+    handoff_home, workspace, monkeypatch, capsys
+):
+    """A session-CONFIRMED match (same real CLAUDE_CODE_SESSION_ID wrote it) is
+    trusted under the full workday-long TTL, and from a cwd that is NOT the
+    workspace — proving the fix doesn't regress the core "resolve from anywhere"
+    convenience candidate 1 exists for, it just now additionally requires (when a
+    real session id is available) that the resolving call be the SAME session."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-alpha")
+    handoff_precheck.write_task_context(TASK, PROJECT, workspace)
+    assert handoff_precheck.load_task_context(TASK) == (PROJECT, workspace)
+    assert "task-context-resolved" in capsys.readouterr().err
+
+
+def test_load_task_context_own_session_ignores_foreign_cache_for_same_slug(
+    handoff_home, tmp_path, monkeypatch
+):
+    """Session-confirmed ownership resolves even when a DIFFERENT project has a
+    live cache for the identical task slug written by a foreign session — a
+    confirmed match is not "ambiguous" just because strangers share the slug."""
+    ws_own = tmp_path / "ws-own"
+    ws_own.mkdir()
+    ws_foreign = tmp_path / "ws-foreign"
+    ws_foreign.mkdir()
+    shared_task = "shared-slug"
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-foreign")
+    handoff_precheck.write_task_context(shared_task, "foreign-project", ws_foreign)
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-own")
+    handoff_precheck.write_task_context(shared_task, PROJECT, ws_own)
+
+    assert handoff_precheck.load_task_context(shared_task) == (PROJECT, ws_own)
+
+
+def test_load_task_context_foreign_session_match_excluded_not_misrouted(
+    handoff_home, tmp_path, monkeypatch
+):
+    """THE R4 regression case (gemini, "Cross-Project Context Bleed"): project A's
+    chain (a real, distinct Claude Code session) has ALREADY written its context
+    cache for a task slug. Project B's chain — a genuinely DIFFERENT Claude Code
+    session — later calls an omitted-args lookup for the SAME slug BEFORE B has
+    written its own cache. Pre-v4 this returned A's (project, workspace) pair
+    unambiguously (exactly one cache existed) — a silent cross-project route.
+    Post-v4 it must return None: A's cache is POSITIVELY FOREIGN (both sides have
+    a real, differing session id), so it's excluded outright regardless of age or
+    match count."""
+    ws_a = tmp_path / "ws-time-a"
+    ws_a.mkdir()
+    shared_task = "time-staggered-slug"
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-project-a")
+    handoff_precheck.write_task_context(shared_task, "project-time-a", ws_a)
+
+    # Project B's chain: a DIFFERENT real session, and (the crux of the bug) it has
+    # NOT written its own cache yet — so the scan sees exactly ONE cache (A's).
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-project-b")
+    assert handoff_precheck.load_task_context(shared_task) is None
+
+
+def test_audit_run_time_staggered_foreign_session_falls_back_to_cwd_default(
+    handoff_home, tmp_path, monkeypatch
+):
+    """End-to-end proof through the real CLI entry point (not just the library
+    function) for the exact R4 attack scenario: project A already ran `precheck`
+    (real session A); project B's `audit-run --task <same-slug>` (real, DIFFERENT
+    session B, omitted --project/--workspace, B has no cache of its own yet) must
+    land on B's own safe cwd-default — never silently write into A's workspace."""
+    ws_a = tmp_path / "ws-cli-a"
+    ws_a.mkdir()
+    shared_task = "cli-time-staggered"
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-cli-a")
+    handoff_precheck.write_task_context(shared_task, "project-cli-a", ws_a)
+
+    caller_cwd = tmp_path / "caller-cwd-b"
+    caller_cwd.mkdir()
+    monkeypatch.chdir(caller_cwd)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-cli-b")
+    ffile = _findings_file(tmp_path, "0" * 40, fid="Ftimestagger")
+    rc = codex_audit.main_audit_run(
+        ["--task", shared_task, "--run-index", "1", "--findings-file", str(ffile)]
+    )
+    assert rc == 0
+    # landed on B's own cwd-default project — NEVER project-cli-a.
+    assert codex_audit.findings_path(caller_cwd.name, shared_task, 1).exists()
+    assert not codex_audit.findings_path("project-cli-a", shared_task, 1).exists()
+
+
+def test_load_task_context_own_session_collision_across_two_projects_refuses(
+    handoff_home, tmp_path, monkeypatch
+):
+    """Rare edge case: the SAME real session wrote caches for the identical task
+    slug in TWO different projects (e.g. a single long session touched both). Even
+    though both are confirmed "ours", which one is meant is still genuinely
+    ambiguous — refuse rather than guess."""
+    ws_x = tmp_path / "ws-own-x"
+    ws_x.mkdir()
+    ws_y = tmp_path / "ws-own-y"
+    ws_y.mkdir()
+    shared_task = "own-session-collision"
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-both")
+    handoff_precheck.write_task_context(shared_task, "own-project-x", ws_x)
+    handoff_precheck.write_task_context(shared_task, "own-project-y", ws_y)
+    assert handoff_precheck.load_task_context(shared_task) is None
+
+
+def test_load_task_context_unknown_session_past_unconfirmed_ttl_expires_quickly(
+    handoff_home, workspace, capsys
+):
+    """The residual (session-inconclusive) path's window is now bounded by the
+    much shorter TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS, not the 24h
+    TASK_CONTEXT_TTL_SECONDS a session-confirmed match would get — a cache that
+    would have been well within the old 24h TTL is now correctly treated as
+    expired once it's past the short unconfirmed window."""
+    path = handoff_precheck._task_context_path(PROJECT, TASK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    past_unconfirmed_ttl_ts = (
+        datetime.now(UTC)
+        - timedelta(seconds=handoff_precheck.TASK_CONTEXT_TTL_UNCONFIRMED_SECONDS + 30)
+    ).isoformat(timespec="seconds")
+    path.write_text(
+        json.dumps(
+            {
+                "task": TASK,
+                "project": PROJECT,
+                "workspace": str(workspace),
+                "written_at": past_unconfirmed_ttl_ts,
+            }
+        )
+    )
+    assert handoff_precheck.load_task_context(TASK) is None
+    assert "task-context-expired" in capsys.readouterr().err
 
 
 def test_cross_project_same_task_slug_does_not_clobber(handoff_home, tmp_path, capsys):
