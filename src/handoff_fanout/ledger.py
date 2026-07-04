@@ -101,14 +101,14 @@ UNVERIFIABLE_KINDS: dict[str, list[str]] = {
     # writers below are prompt/brief text, not code, and stay unfixable in-scope.
     "queue.done": [
         "out-of-band: templates.py:338 teaches the AI session `touch {handoff_home}/{project}/queue/{task}.done`",
-        "out-of-band: retro_gate.py:459 teaches the AI session `touch {queue_dir}/{task}.done` "
+        "out-of-band: retro_gate.py:480 teaches the AI session `touch {queue_dir}/{task}.done` "
         "(the give-up path on a blocked retro gate)",
     ],
     # P1-beta (fix3): watchdog.py's own mode-4 recovery instructions (printed to a human/
     # AI operator, not a python call site) hand-write this kind — an out-of-band writer
     # the census's original code-only scan never surfaced.
     "batch.sub.blocked": [
-        "out-of-band: watchdog.py:251 mode-4 (529-suspected) recovery instructions teach "
+        "out-of-band: watchdog.py:277 mode-4 (529-suspected) recovery instructions teach "
         "the operator/AI session `touch {batch_dir}/{sub_id}.blocked` (the give-up path "
         "that triggers degraded fan-in) — never routed through the facade",
     ],

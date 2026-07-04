@@ -30,13 +30,13 @@ task-id 无关——task-id 是 relpath 的变量部分，不是 kind 的一部�
 
 | kind | relpath 模式 | create/update 写者 | delete 写者 | 1a 判定 |
 |---|---|---|---|---|
-| `queue.md` | `queue/<task>.md` | dump.py（`atomic_replace`，含 batch sub-task / fan-in 复用同 kind）；watchdog.py `_dump_degraded_fan_in`（mode 3，`watchdog.py:303`）`atomic_replace`——**1b 起线程 `ledger=`** | （从不删） | **covered**（1b：watchdog.py 降级 fan-in 路径已接 facade，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
-| `queue.uri` | `queue/<task>.uri` | dump.py, spawn.py（`atomic_replace`）；watchdog.py `_dump_degraded_fan_in`（`watchdog.py:308`）同样无 `ledger=` | dump.py, spawn.py（`ledger_unlink`） | **UNVERIFIABLE**（实施期修正：launcher `install/auto-continue.sh` `mv "$URI_FILE" "$LAUNCHED_FILE"` 消费该文件、且失败/重试路径 `mv "$LAUNCHED_FILE" "$URI_FILE"` 会写回——python facade 覆盖 create/update/delete 三侧，但 launcher 的 mv 既读又写同一 relpath，是第四个不受 python facade 管辖的写者，故整个 kind 恒 UNVERIFIABLE，混合所有权同 `queue.heartbeat`；fix2 补记 watchdog.py 也是一个未插桩写者，不改变已是 UNVERIFIABLE 的结论） |
-| `queue.singlepane` | `queue/<task>.singlepane` | dump.py（`write_text`→`ledger_write_text`）, spawn.py（`atomic_replace`） | dump.py, spawn.py（`ledger_unlink`）；gc_singlepane.py `_quarantine()`（`gc_singlepane.py:211`）`shutil.move` 进 `_gc_quarantine/`（`op=quarantine`）——**1b 起经 `ledger_quarantine()`** | **covered**（1b：GC 隔离的 delete-族写者已接 `ledger_quarantine()`，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
-| `queue.done` | `queue/<task>.done` | dump.py（`touch`→`ledger_touch`）；**codex_audit.py succession relay（`codex_audit.py:2366-2377`）`done_path.write_text(...)` 直写，无 `ledger=`，每次中枢交棒都触发**；**out-of-band**（`templates.py:338` 教 STOP 控制块 `touch {handoff_home}/{project}/queue/{task}.done`；`retro_gate.py:459` 教 blocked-retro 放弃路径 `touch {queue_dir}/{task}.done`） | （从不删；终态） | **UNVERIFIABLE**（fix3 P1-α：三个独立 uncovered 写者——一个非-dump python 模块 + 两处指令文本教写，census 原写面枚举对两类写者结构性盲的第三次复发） |
-| `queue.BLOCKED.md` | `queue/<task>.BLOCKED.md` | dump.py（2 处 `write_text`→`ledger_write_text`：`write_active_dump` blocked 分支 + `_write_worktree_block`）；**out-of-band**（`templates.py:165`/`:176`/`:482` 教 AI session `echo`/heredoc 手写）；**watchdog.py `_mark_orphan`（mode 5，`watchdog.py:840`）`write_with_fsync` 直写，无 `ledger=`** | dump.py（2 处 `ledger_unlink`：active-supersede + `_write_worktree_block`） | **UNVERIFIABLE**（fix2 P1-B：out-of-band AI-session 写 + watchdog.py 未插桩写，两个独立的 uncovered 写者） |
+| `queue.md` | `queue/<task>.md` | dump.py（`atomic_replace`，含 batch sub-task / fan-in 复用同 kind）；watchdog.py `_dump_degraded_fan_in`（mode 3，`watchdog.py:331`）`atomic_replace`——**1b 起线程 `ledger=`** | （从不删） | **covered**（1b：watchdog.py 降级 fan-in 路径已接 facade，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
+| `queue.uri` | `queue/<task>.uri` | dump.py, spawn.py（`atomic_replace`）；watchdog.py `_dump_degraded_fan_in`（`watchdog.py:337-340`）**1b 起线程 `ledger=`** | dump.py, spawn.py（`ledger_unlink`） | **UNVERIFIABLE**（实施期修正：launcher `install/auto-continue.sh` `mv "$URI_FILE" "$LAUNCHED_FILE"` 消费该文件、且失败/重试路径 `mv "$LAUNCHED_FILE" "$URI_FILE"` 会写回——python facade 覆盖 create/update/delete 三侧，但 launcher 的 mv 既读又写同一 relpath，是第四个不受 python facade 管辖的写者，故整个 kind 恒 UNVERIFIABLE，混合所有权同 `queue.heartbeat`；watchdog.py 的降级 fan-in 写者 1b 起已接 facade，本 kind 仍 UNVERIFIABLE **只因** launcher `mv` 消费/写回同一 relpath 这一个 out-of-band 写者） |
+| `queue.singlepane` | `queue/<task>.singlepane` | dump.py（`write_text`→`ledger_write_text`）, spawn.py（`atomic_replace`） | dump.py, spawn.py（`ledger_unlink`）；gc_singlepane.py `_quarantine()`（`gc_singlepane.py:220`）`shutil.move` 进 `_gc_quarantine/`（`op=quarantine`）——**1b 起经 `ledger_quarantine()`** | **covered**（1b：GC 隔离的 delete-族写者已接 `ledger_quarantine()`，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
+| `queue.done` | `queue/<task>.done` | dump.py（`touch`→`ledger_touch`）；**codex_audit.py succession relay（`codex_audit.py:2575-2587`）1b 起经 `ledger_write_text`**；**out-of-band**（`templates.py:338` 教 STOP 控制块 `touch {handoff_home}/{project}/queue/{task}.done`；`retro_gate.py:480` 教 blocked-retro 放弃路径 `touch {queue_dir}/{task}.done`） | （从不删；终态） | **UNVERIFIABLE**（fix3 P1-α → 1b-1 收敛：codex_audit.py 的 python 直写已在 1b 接 facade，仅剩**两个** out-of-band 指令文本写者——`templates.py:338` STOP 控制块 + `retro_gate.py:480` blocked-retro 放弃路径，均教 AI session 裸 `touch`——使本 kind 恒 UNVERIFIABLE） |
+| `queue.BLOCKED.md` | `queue/<task>.BLOCKED.md` | dump.py（2 处 `write_text`→`ledger_write_text`：`write_active_dump` blocked 分支 + `_write_worktree_block`）；**out-of-band**（`templates.py:165`/`:176`/`:482` 教 AI session `echo`/heredoc 手写）；**watchdog.py `_mark_orphan`（mode 5，`watchdog.py:870`）1b 起线程 `ledger=`** | dump.py（2 处 `ledger_unlink`：active-supersede + `_write_worktree_block`） | **UNVERIFIABLE**（fix2 P1-B → 1b-1 收敛：watchdog.py mode-5 与 retro_gate.py `_write_blocked_md` 的 python 写者 1b 均已接 facade，仅剩**一个** out-of-band 写者——`templates.py:165`/`:176`/`:482` 教 AI session `echo`/heredoc 手写——使本 kind 恒 UNVERIFIABLE） |
 | `queue.heartbeat` | `queue/<task>.heartbeat` | **out-of-band**（`templates.py:279` 教 AI session 裸 `touch`） | dump.py（`ledger_unlink`，终态清理，2 处） | **UNVERIFIABLE**（create 侧不可判） |
-| `ack.worktree` | `ack/<task>.worktree` | dump.py, spawn.py（`atomic_replace`） | spawn.py（`ledger_unlink`，rollback）；worktree.py GC reclaim（`worktree.py:1387`/`:1410`）——**1b 起经 `ledger_unlink()`** | **covered**（1b：worktree GC 的 delete-族写者已接 `ledger_unlink()`，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
+| `ack.worktree` | `ack/<task>.worktree` | dump.py, spawn.py（`atomic_replace`） | spawn.py（`ledger_unlink`，rollback）；worktree.py GC reclaim（`worktree.py:1402`/`:1425`）——**1b 起经 `ledger_unlink()`** | **covered**（1b：worktree GC 的 delete-族写者已接 `ledger_unlink()`，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
 | `ack.queued` | `ack/<task>.queued` | dump.py（`write_text`→`ledger_write_text`） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **covered** |
 | `ack.singlepane_busy` | `ack/<task>.singlepane_busy.txt` | dump.py（`write_text`→`ledger_write_text`） | （从不删） | **covered** |
 | `ack.old_ready` | `ack/<task>.old_ready` | dump.py（`write_with_fsync`，经 `atomic.py` chokepoint） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **covered** |
@@ -46,12 +46,12 @@ task-id 无关——task-id 是 relpath 的变量部分，不是 kind 的一部�
 | `batch.manifest` | `batches/<batch>/manifest.json` | dump.py（`write_with_fsync`） | （从不删） | **covered** |
 | `batch.fanin_blocked` | `batches/<batch>/_fanin_blocked` | dump.py（`write_text`→`ledger_write_text`，经 `trigger_fan_in_if_ready`——watchdog.py 调用它时也**正确**线程 `cfg`，故这条路径仍 covered，见下方 watchdog.py 小节） | dump.py（`ledger_unlink`） | **covered** |
 | `batch.sub.done` | `batches/<batch>/<sub>.done` | dump.py（`write_with_fsync`） | （从不删） | **covered** |
-| `batch.sub.blocked` | `batches/<batch>/<sub>.blocked` | dump.py（`write_with_fsync`）；**out-of-band**（`watchdog.py:251` mode-4 529-suspected 恢复手册教操作者/AI session `touch {batch_dir}/{sub_id}.blocked`——触发降级 fan-in 的设计内放弃路径） | （从不删） | **UNVERIFIABLE**（fix3 P1-β：watchdog.py 自己打印的恢复文案是这个 kind 的一个未插桩写者，与 templates.py 教写 BLOCKED.md/heartbeat 同类，本次普查重扫才发现） |
+| `batch.sub.blocked` | `batches/<batch>/<sub>.blocked` | dump.py（`write_with_fsync`）；**out-of-band**（`watchdog.py:277` mode-4 529-suspected 恢复手册教操作者/AI session `touch {batch_dir}/{sub_id}.blocked`——触发降级 fan-in 的设计内放弃路径） | （从不删） | **UNVERIFIABLE**（fix3 P1-β：watchdog.py 自己打印的恢复文案是这个 kind 的一个未插桩写者，与 templates.py 教写 BLOCKED.md/heartbeat 同类，本次普查重扫才发现） |
 | `batch.sub.heartbeat` | `batches/<batch>/<sub>.heartbeat` | **out-of-band**（`templates.py:522` 教 AI session 裸 `touch`） | dump.py（`ledger_unlink`，2 处：batch-done / batch-blocked 终态清理） | **UNVERIFIABLE** |
 | `batch.sub.env` | `batches/<batch>/<sub>.env` | dump.py（`write_role_env`→`atomic.write_with_fsync`，实施中补发现，原始 grep 漏记在 kind 表但未漏调用点） | （从不删） | **covered** |
-| `batch.fanin_env` | `batches/<batch>/fan-in.env` | dump.py（同上，`write_role_env` 第二调用点，task=batch_id）；watchdog.py `_dump_degraded_fan_in`（mode 3，`watchdog.py:278`）调用同一 `write_role_env`——**1b 起线程 `ledger=`** | （从不删） | **covered**（1b：降级 fan-in 路径的 role-env 写已接 facade，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
+| `batch.fanin_env` | `batches/<batch>/fan-in.env` | dump.py（同上，`write_role_env` 第二调用点，task=batch_id）；watchdog.py `_dump_degraded_fan_in`（mode 3，`watchdog.py:304`）调用同一 `write_role_env`——**1b 起线程 `ledger=`** | （从不删） | **covered**（1b：降级 fan-in 路径的 role-env 写已接 facade，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
 | `batch.corrupted` | `batches/<batch>/_corrupted` | dump.py（`load_manifest` 内 `atomic_create`，manifest.json JSON 解析失败时的哨兵） | （从不删） | **covered**（1b：watchdog.py 的前置 `dump.load_manifest(batch_dir, cfg=cfg)` 现线程 `cfg`——`_corrupted` 哨兵写路径已接 facade，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
-| `batch.fanin_triggered` | `batches/<batch>/_fanin_triggered` | dump.py（`trigger_fan_in_if_ready` 内 `atomic_create`，一次性触发哨兵，watchdog.py 经该函数调用时 `cfg` 有正确线程，这条路径 covered）；watchdog.py mode 3 超时路径（`watchdog.py:219`）额外 `atomic_create`——**1b 起线程 `ledger=`** | dump.py（同上，从不删）；watchdog.py mode 2 心跳陈旧重置（`watchdog.py:180`）`.unlink()` 清掉该 marker 后重触发——**1b 起经 `ledger_unlink()`** | **covered**（1b：mode 3 create 与 mode 2 delete 两条路径均已接 facade，两个 uncovered 写者全关闭，promoted from UNVERIFIABLE） |
+| `batch.fanin_triggered` | `batches/<batch>/_fanin_triggered` | dump.py（`trigger_fan_in_if_ready` 内 `atomic_create`，一次性触发哨兵，watchdog.py 经该函数调用时 `cfg` 有正确线程，这条路径 covered）；watchdog.py mode 3 超时路径（`watchdog.py:244`）额外 `atomic_create`——**1b 起线程 `ledger=`** | dump.py（同上，从不删）；watchdog.py mode 2 心跳陈旧重置（`watchdog.py:195-204`）`.unlink()` 清掉该 marker 后重触发——**1b 起经 `ledger_unlink()`** | **covered**（1b：mode 3 create 与 mode 2 delete 两条路径均已接 facade，两个 uncovered 写者全关闭，promoted from UNVERIFIABLE） |
 
 **实施期修正说明**：上述 4 个 kind（`batch.sub.env`/`batch.fanin_env`/`batch.corrupted`/`batch.fanin_triggered`）在初版普查（§3 自证 diff）时已被 grep 捕获到调用点（`write_role_env`/`load_manifest`/`atomic_create` 均在最初的 `atomic_replace|write_with_fsync|atomic_create` 全量列表里），但写 kind 枚举表时遗漏——这是「grep 捕获了调用点 ≠ 分类学已完整归类」的真实教训：自证 diff 只保证「没漏调用点」，不保证「每个调用点都归对了 kind」。实现阶段逐个 call site 过一遍时补上，未影响 unlink/write_text/touch 的 16+9 计数（这 4 个都是 create/update 侧，走既有 atomic.py chokepoint，不占 unlink/write_text 迁移清单名额）。
 
@@ -91,26 +91,26 @@ design §6 non-goals 仍然成立——1a **不**把这三个模块接入 facade
 
 | 行号 | primitive | 目标 | kind 归属 | 结论 |
 |---|---|---|---|---|
-| `:100`/`:109` | `.unlink()` | `watchdog.lock`（`handoff_root()` 级、非任何 `<project>/`） | 不是 kind（liveness-state 同 `.spawn.lock`，design §1.1 状态二分本就排除） | 不需处置 |
-| `:143` | `dump.load_manifest(batch_dir, cfg=cfg)`（1b 起传 `cfg`） | `batches/<batch>/_corrupted`（仅 manifest 损坏时触发） | `batch.corrupted` | **covered**（1b：见上表） |
-| `:164`/`:183` | `dump.trigger_fan_in_if_ready(..., cfg=cfg)`（**有传 `cfg`**） | `_fanin_triggered` / `_fanin_blocked` / fan-in `.md`/`.uri`/`fan-in.env` 等 | 各自 kind | **该路径本身正确插桩**——cfg 被线程进 `trigger_fan_in_if_ready` 内部（dump.py 自己的函数体），这条调用不新增缺口 |
-| `:180` | `(batch_dir / marker).unlink()`（marker ∈ `_fan_in_started`/`_fanin_triggered`，mode 2 心跳陈旧重置；1b 起 `_fanin_triggered` 经 `ledger_unlink()`，`_fan_in_started` 仍裸 unlink=非 kind） | `_fan_in_started`（非 kind）/ `_fanin_triggered` | `batch.fanin_triggered` | **covered**（1b：delete 侧已接 facade，见上表） |
-| `:218` | `atomic.atomic_create(... "_watchdog_triggered")` | `_watchdog_triggered` | 不是既有 kind（watchdog 私有终态标记，未被 `_scan_actual` 扫描，不影响 verify） | 不扩展 kind 表（防 scope creep；1b 若要接它再建） |
-| `:219` | `atomic.atomic_create(... "_fanin_triggered")`（1b 起线程 `ledger=`，mode 3 超时路径） | `_fanin_triggered` | `batch.fanin_triggered` | **covered**（1b：create 侧已接 facade，见上表） |
-| `:236`/`:238`, `:377`/`:381` | `_mark_529_suspected` / `_mark_single_task_529` | `<sub>.529-suspected` / `<task>.529-suspected` | 不是既有 kind（健康/心跳信号族，design §1.1 liveness-state 精神一致） | 不扩展 kind 表 |
-| `:276` | `dump.detect_baseline(...)` | 只读 | — | 无写操作 |
-| `:278` | `dump.write_role_env(batch_dir / "fan-in.env", ...)`（1b 起线程 `ledger=`，mode 3 降级 fan-in） | `batches/<batch>/fan-in.env` | `batch.fanin_env` | **covered**（1b：见上表） |
-| `:303` | `atomic.atomic_replace(queue_dir / f"{fan_in_task}.md", content)`（1b 起线程 `ledger=`，mode 3 降级 fan-in） | `queue/<fan_in_task>.md` | `queue.md` | **covered**（1b：见上表） |
-| `:308` | `atomic.atomic_replace(queue_dir / f"{fan_in_task}.uri", ...)`（无 `ledger=`） | `queue/<fan_in_task>.uri` | `queue.uri` | 已是 UNVERIFIABLE（launcher mv），本条只是补记额外写者 |
-| `:840` | `atomic.write_with_fsync(blocked_md, content)`（无 `ledger=`，mode 5 孤儿检测） | `queue/<task>.BLOCKED.md` | `queue.BLOCKED.md` | **UNVERIFIABLE**（见上表；与 templates.py 的 out-of-band 教写并列两个独立 uncovered 写者） |
-| `:895` | `atomic.atomic_replace(marker, content)`（`<task>.stale-spawn`） | `queue/<task>.stale-spawn` | 不是既有 kind（unified-spawn 残留清理提示，未被 `_scan_actual` 扫描） | 不扩展 kind 表 |
+| `:117`/`:126` | `.unlink()` | `watchdog.lock`（`handoff_root()` 级、非任何 `<project>/`） | 不是 kind（liveness-state 同 `.spawn.lock`，design §1.1 状态二分本就排除） | 不需处置 |
+| `:160` | `dump.load_manifest(batch_dir, cfg=cfg)`（1b 起传 `cfg`） | `batches/<batch>/_corrupted`（仅 manifest 损坏时触发） | `batch.corrupted` | **covered**（1b：见上表） |
+| `:181`/`:207` | `dump.trigger_fan_in_if_ready(..., cfg=cfg)`（**有传 `cfg`**） | `_fanin_triggered` / `_fanin_blocked` / fan-in `.md`/`.uri`/`fan-in.env` 等 | 各自 kind | **该路径本身正确插桩**——cfg 被线程进 `trigger_fan_in_if_ready` 内部（dump.py 自己的函数体），这条调用不新增缺口 |
+| `:195-204` | `(batch_dir / marker).unlink()`（marker ∈ `_fan_in_started`/`_fanin_triggered`，mode 2 心跳陈旧重置；1b 起 `_fanin_triggered` 经 `ledger_unlink()`，`_fan_in_started` 仍裸 unlink=非 kind） | `_fan_in_started`（非 kind）/ `_fanin_triggered` | `batch.fanin_triggered` | **covered**（1b：delete 侧已接 facade，见上表） |
+| `:242` | `atomic.atomic_create(... "_watchdog_triggered")` | `_watchdog_triggered` | 不是既有 kind（watchdog 私有终态标记，未被 `_scan_actual` 扫描，不影响 verify） | 不扩展 kind 表（防 scope creep；1b 若要接它再建） |
+| `:244` | `atomic.atomic_create(... "_fanin_triggered")`（1b 起线程 `ledger=`，mode 3 超时路径） | `_fanin_triggered` | `batch.fanin_triggered` | **covered**（1b：create 侧已接 facade，见上表） |
+| `:262`/`:264`, `:407`/`:411` | `_mark_529_suspected` / `_mark_single_task_529` | `<sub>.529-suspected` / `<task>.529-suspected` | 不是既有 kind（健康/心跳信号族，design §1.1 liveness-state 精神一致） | 不扩展 kind 表 |
+| `:302` | `dump.detect_baseline(...)` | 只读 | — | 无写操作 |
+| `:304` | `dump.write_role_env(batch_dir / "fan-in.env", ...)`（1b 起线程 `ledger=`，mode 3 降级 fan-in） | `batches/<batch>/fan-in.env` | `batch.fanin_env` | **covered**（1b：见上表） |
+| `:331` | `atomic.atomic_replace(queue_dir / f"{fan_in_task}.md", content)`（1b 起线程 `ledger=`，mode 3 降级 fan-in） | `queue/<fan_in_task>.md` | `queue.md` | **covered**（1b：见上表） |
+| `:337-340` | `atomic.atomic_replace(queue_dir / f"{fan_in_task}.uri", ...)`（**1b 起线程 `ledger=`**） | `queue/<fan_in_task>.uri` | `queue.uri` | 本写者 1b 起已接 facade；kind 仍 UNVERIFIABLE 因 launcher mv 消费/写回同一 relpath |
+| `:870` | `atomic.write_with_fsync(blocked_md, content)`（**1b 起线程 `ledger=`**，mode 5 孤儿检测） | `queue/<task>.BLOCKED.md` | `queue.BLOCKED.md` | **UNVERIFIABLE**（见上表；本写者 1b 起已接 facade，kind 仍 UNVERIFIABLE 因 templates.py 这一个 out-of-band 教写） |
+| `:925` | `atomic.atomic_replace(marker, content)`（`<task>.stale-spawn`） | `queue/<task>.stale-spawn` | 不是既有 kind（unified-spawn 残留清理提示，未被 `_scan_actual` 扫描） | 不扩展 kind 表 |
 
-**worktree.py**：`worktree.py:1387`/`:1410`（GC reclaim 分支）清 `ack/<task>.worktree` 侧车——**1b 起经
+**worktree.py**：`worktree.py:1402`/`:1425`（GC reclaim 分支）清 `ack/<task>.worktree` 侧车——**1b 起经
 `ledger_unlink()`**，`ack.worktree` promoted 为 covered（见上表）。同文件 `ws_file.write_text`
-（`:592`/`:653`/`:799`）落在 §1.2 已排除的 `.handoff.code-workspace` payload 上，不新增分类；
-`shutil.copy2`（`:486`）/`shutil.rmtree`（`:1192`）操作的是 worktree 源码树本体，不是任何协议 sidecar。
+（`:607`/`:668`/`:814`）落在 §1.2 已排除的 `.handoff.code-workspace` payload 上，不新增分类；
+`shutil.copy2`（`:501`）/`shutil.rmtree`（`:1207`）操作的是 worktree 源码树本体，不是任何协议 sidecar。
 
-**gc_singlepane.py**：`gc_singlepane.py:211`（`_quarantine()`）把
+**gc_singlepane.py**：`gc_singlepane.py:220`（`_quarantine()`）把
 `queue/<task>.singlepane` 侧车（及其配对的 `.handoff.code-workspace`，已排除）移进
 `_gc_quarantine/<stamp>/`——**1b 起经 `ledger_quarantine()`**（`op=quarantine`），`queue.singlepane`
 promoted 为 covered（见上表）。
@@ -125,13 +125,13 @@ spawn.py 的其他 python 模块」这一类（§3 自证的宽模式命中）�
 gc_singlepane.py 三个**（见 §1.1a），其余 13 个模块当时明确「移交而非静默略过」（见 §3 结论）。
 fix3 收到的两项发现，正是这两个盲区各命中一次：
 
-- **`queue.done`**（P1-α）：`codex_audit.py:2366-2377`（succession relay）`done_path.write_text(...)`
-  直写——这是「非-dump python 模块」盲区的命中，每次 `audit-close --coordinator` 中枢交棒都会
-  触发，是本 kind 里最高频的 uncovered 写者；另有 `templates.py:338`（STOP 控制块教
-  `touch {handoff_home}/{project}/queue/{task}.done`）与 `retro_gate.py:459`（blocked-retro
-  放弃路径教 `touch {queue_dir}/{task}.done`）两处「指令文本」盲区命中。三者独立存在，任一都
-  足以让整个 kind 恒 `UNVERIFIABLE`（AC-1）；这里是三个同时命中。
-- **`batch.sub.blocked`**（P1-β）：`watchdog.py:251`——mode-4（529-suspected）恢复手册打印给
+- **`queue.done`**（P1-α → 1b-1 收敛）：`codex_audit.py:2575-2587`（succession relay）的 python 直写
+  原是「非-dump python 模块」盲区的命中（每次 `audit-close --coordinator` 中枢交棒都触发，曾是本
+  kind 里最高频的 uncovered 写者），**1b-1 已把它接入 `ledger_write_text`**；现仅剩 `templates.py:338`
+  （STOP 控制块教 `touch {handoff_home}/{project}/queue/{task}.done`）与 `retro_gate.py:480`（blocked-retro
+  放弃路径教 `touch {queue_dir}/{task}.done`）两处「指令文本」盲区命中。这两个 out-of-band 写者独立
+  存在，任一都足以让整个 kind 恒 `UNVERIFIABLE`（AC-1）。
+- **`batch.sub.blocked`**（P1-β）：`watchdog.py:277`——mode-4（529-suspected）恢复手册打印给
   操作者/AI session 的文案本身教 `touch {batch_dir}/{sub_id}.blocked`（触发降级 fan-in 的
   设计内放弃路径）——「指令文本」盲区命中，且命中源恰恰是 watchdog.py 自己（fix2 已核对过
   watchdog.py 的**代码写操作**，但没扫过它**打印给人看的文案**——同一模块内两种不同性质的
@@ -148,9 +148,11 @@ fix3 收到的两项发现，正是这两个盲区各命中一次：
    `safe_commit.py`/`status_board.py`/`succession_authority.py`/`supervisor/ack_inbox.py`/
    `supervisor/supervisor_tick.py`）逐个跑写入 primitive allowlist（**这次额外补上了
    `open(...'w'|'a'|'wb'|'ab')` 惯用法**——fix1/fix2 的窄模式 grep 命令字符串里其实没有这个
-   idiom，是本次 P1-δ 逐条核对时才发现的方法性漏洞；正是这个漏洞让 `retro_gate.py:463` 的
-   `open(target, "a")` 直写 `queue/<task>.BLOCKED.md`——已是 UNVERIFIABLE 的第三个独立写者，
-   见 §1.1 表——之前完全没被任何一版 grep 捕获到过），逐条核对目标 relpath 是否落在剩余 7 个
+   idiom，是本次 P1-δ 逐条核对时才发现的方法性漏洞；正是这个漏洞让 fix3-δ 当时抓到 `retro_gate.py`
+   `_write_blocked_md` 的裸 `open(target, "a")` 直写 `queue/<task>.BLOCKED.md`——fix3 当时 `queue.BLOCKED.md`
+   的第三个独立 uncovered 写者，见 §1.1 表——此前完全没被任何一版 grep 捕获到过；**该 python 写者
+   1b-1 已接 `ledger_append_text`（`retro_gate.py:494`），原 open() 所在的 line 463 现为 `ev_path = str(...)`
+   赋值、不再是 open()**），逐条核对目标 relpath 是否落在剩余 7 个
    COVERED kind（`ack.queued`/`ack.singlepane_busy`/`ack.old_ready`/`batch.manifest`/
    `batch.fanin_blocked`/`batch.sub.done`/`batch.sub.env`）的 `_KIND_FILE` 模式内。
 
@@ -172,8 +174,8 @@ ledger.py `COVERED_KINDS`）。**
 
 | 对象 | 出现位置 | 排除理由 |
 |---|---|---|
-| `*.handoff.code-workspace`（singlepane `ws_file` / worktree `cws`） | `dump.py:616`（`write_text`）/ `spawn.py:459`（`atomic_replace`）/ `spawn.py:281`（`unlink`，`_rollback`） | 这是 VS Code 编辑器读的**载荷文件**，不是 watchdog/闸解析的协议判定 sidecar（AC-1 的「sidecar 变更事件」指协议状态，不指编辑器 payload）。unlink 调用点仍按 §2 规则迁移到 `ledger_unlink()`（facade 统一），但传 `ledger=None`——即「migrate 调用点」与「migrate 语义」分开处理。 |
-| `_recovery/orphans-<ts>.json` | `dump.py:2066`（`write_text`） | **跨项目全局文件**（`handoff_root() / "_recovery"`，不挂在任何单一 `<project>/`），不吻合本账本「每项目一本」的模型；且是操作员触发的诊断快照，非协议状态。留作 uncovered，不建 facade 调用。 |
+| `*.handoff.code-workspace`（singlepane `ws_file` / worktree `cws`） | `dump.py:641`（`write_text`）/ `spawn.py:498`（`atomic_replace`）/ `spawn.py:313`（`unlink`，`_rollback`） | 这是 VS Code 编辑器读的**载荷文件**，不是 watchdog/闸解析的协议判定 sidecar（AC-1 的「sidecar 变更事件」指协议状态，不指编辑器 payload）。unlink 调用点仍按 §2 规则迁移到 `ledger_unlink()`（facade 统一），但传 `ledger=None`——即「migrate 调用点」与「migrate 语义」分开处理。 |
+| `_recovery/orphans-<ts>.json` | `dump.py:2156`（`write_text`） | **跨项目全局文件**（`handoff_root() / "_recovery"`，不挂在任何单一 `<project>/`），不吻合本账本「每项目一本」的模型；且是操作员触发的诊断快照，非协议状态。留作 uncovered，不建 facade 调用。 |
 
 ## 2. `atomic_replace` temp 路径归一化规则（verify 实况扫描必须遵守）
 
@@ -249,9 +251,10 @@ brief 点名 + 中枢外脑对抗核验 CONFIRMED 的模块。**fix3 补完了�
 `succession_authority.py`/`supervisor/ack_inbox.py`/`supervisor/supervisor_tick.py`）——对每个模块
 的每一处写入 primitive 命中（含 P1-δ 补上的 `open(...'w'|'a')` idiom）逐一核对目标 relpath 是否
 匹配 §1.1 `_KIND_FILE`（或 batch.* 特殊路径）里任何一个已有 kind，结果：
-- **命中已有 kind**：`codex_audit.py`（`queue.done`，非-dump python 模块直写，见 §1.1b）、
-  `retro_gate.py`（`queue.done` 的指令文本教写 + `queue.BLOCKED.md` 的裸 `open(...'a')` 直写，
-  已是 UNVERIFIABLE，追加记录不改判定）——**均已折入 §1.1/§1.1b**。
+- **命中已有 kind**：`codex_audit.py`（`queue.done`，非-dump python 模块写者，1b-1 已接 `ledger_write_text`，见 §1.1b）、
+  `retro_gate.py`（`queue.done` 的指令文本教写〔out-of-band，仍在〕 + `queue.BLOCKED.md` 的 `_write_blocked_md`
+  写者〔fix3-δ 当时是裸 `open(...'a')`，1b-1 已接 `ledger_append_text`〕）——**均已折入 §1.1/§1.1b**；两 kind 仍
+  UNVERIFIABLE 因各自剩的 out-of-band 指令文本写者，追加记录不改判定。
 - **零命中**（写入目标不落在任何已知 kind 的 relpath 上）：其余 12 个模块（`audit_evidence.py`/
   `coord_dispatch.py`/`handoff_precheck.py`/`heartbeat.py`（除只读 `load_manifest`/`*.done`
   glob 外无写）/`memory_baseline.py`/`prune.py`（删的是已 UNVERIFIABLE 的 `queue.heartbeat`/
@@ -264,8 +267,8 @@ brief 点名 + 中枢外脑对抗核验 CONFIRMED 的模块。**fix3 补完了�
   等），这些落在 `verify()` 的「uncensused kind」fail-safe 里（详见 §1.1b）。
 - 另有一处方法性发现：本次核对补上了 `open(...'w'|'a'|'wb'|'ab')` idiom——fix1/fix2 两版窄/宽
   模式 grep 命令实际上都没有覆盖这个 idiom（§1.1 方法步骤 1 的 allowlist 文字上写了它，但历次
-  实跑的 grep 命令字符串遗漏），这正是 `retro_gate.py:463` 的裸 `open()` 直写此前完全没被任何一版
-  grep 捕获到的根因——本表已在 §7「方法（§1.2 五步）」的命令示例层面记下这个教训（grep 命令必须
+  实跑的 grep 命令字符串遗漏），这正是 fix3-δ 当时 `retro_gate.py` `_write_blocked_md` 的裸 `open()` 直写此前完全没被任何一版
+  grep 捕获到的根因（该写者 1b-1 已接 `ledger_append_text`（`retro_gate.py:494`）、原 open() 所在的 line 463 现为 `ev_path = str(...)` 赋值）——本表已在 §7「方法（§1.2 五步）」的命令示例层面记下这个教训（grep 命令必须
   与文字 allowlist 逐项对齐，不能只靠文字描述）。
 
 **结论：diff 不再为空，且 14 个残差模块已清零** — 窄模式枚举的 in-scope 清单（dump.py/spawn.py）
@@ -285,19 +288,19 @@ scope 内（design §6 non-goals：不接其余写者）。
 
 | # | 文件:行 | 目标 relpath | kind | `ledger=` |
 |---|---|---|---|---|
-| 1 | dump.py:600 | `queue/<task>.singlepane` | `queue.singlepane` | 实参 |
-| 2 | dump.py:677 | `queue/<task>.singlepane`（except 分支） | `queue.singlepane` | 实参 |
-| 3 | dump.py:1253 | `queue/<task>.uri` | `queue.uri` | 实参 |
-| 4 | dump.py:1259 | `queue/<task>.heartbeat` | `queue.heartbeat` | 实参（kind 本身 UNVERIFIABLE，delete 事件仍记） |
-| 5 | dump.py:1278 | `queue/<task>.uri` | `queue.uri` | 实参 |
-| 6 | dump.py:1282 | `queue/<task>.heartbeat` | `queue.heartbeat` | 实参 |
-| 7 | dump.py:1294 | `queue/<task>.BLOCKED.md` | `queue.BLOCKED.md` | 实参 |
-| 8 | dump.py:1883 | `batches/<batch>/_fanin_blocked` | `batch.fanin_blocked` | 实参 |
-| 9 | dump.py:1986 | `batches/<batch>/<sub>.heartbeat` | `batch.sub.heartbeat` | 实参 |
-| 10 | dump.py:2032 | `batches/<batch>/<sub>.heartbeat` | `batch.sub.heartbeat` | 实参 |
-| 11 | dump.py:2134 | 循环：`ack.spawned`/`ack.submitted`/`ack.queued`/`queue.BLOCKED.md`/`ack.old_ready`/`queue.heartbeat`（按 dict key 逐个归类，非单一 kind） | 各自对应 | 实参（逐项） |
-| 12 | dump.py:2139 | `launched/<task>-*.txt` | `launched` | 实参 |
-| 13 | dump.py:2219 | `queue/<task>.uri` | `queue.uri` | 实参 |
+| 1 | dump.py:603 | `queue/<task>.singlepane` | `queue.singlepane` | 实参 |
+| 2 | dump.py:680 | `queue/<task>.singlepane`（except 分支） | `queue.singlepane` | 实参 |
+| 3 | dump.py:1256 | `queue/<task>.uri` | `queue.uri` | 实参 |
+| 4 | dump.py:1262 | `queue/<task>.heartbeat` | `queue.heartbeat` | 实参（kind 本身 UNVERIFIABLE，delete 事件仍记） |
+| 5 | dump.py:1281 | `queue/<task>.uri` | `queue.uri` | 实参 |
+| 6 | dump.py:1285 | `queue/<task>.heartbeat` | `queue.heartbeat` | 实参 |
+| 7 | dump.py:1297 | `queue/<task>.BLOCKED.md` | `queue.BLOCKED.md` | 实参 |
+| 8 | dump.py:1886 | `batches/<batch>/_fanin_blocked` | `batch.fanin_blocked` | 实参 |
+| 9 | dump.py:1989 | `batches/<batch>/<sub>.heartbeat` | `batch.sub.heartbeat` | 实参 |
+| 10 | dump.py:2035 | `batches/<batch>/<sub>.heartbeat` | `batch.sub.heartbeat` | 实参 |
+| 11 | dump.py:2137 | 循环：`ack.spawned`/`ack.submitted`/`ack.queued`/`queue.BLOCKED.md`/`ack.old_ready`/`queue.heartbeat`（按 dict key 逐个归类，非单一 kind） | 各自对应 | 实参（逐项） |
+| 12 | dump.py:2142 | `launched/<task>-*.txt` | `launched` | 实参 |
+| 13 | dump.py:2222 | `queue/<task>.uri` | `queue.uri` | 实参 |
 | 14 | spawn.py:307 | `queue/<task>.uri` + `queue/<task>.singlepane`（循环） | `queue.uri` / `queue.singlepane` | 实参 |
 | 15 | spawn.py:313 | `*.handoff.code-workspace`（`ws_file`） | （排除，见 §1.2） | `None`（facade 调用点统一，但不记账） |
 | 16 | spawn.py:395 | `ack/<task>.worktree` | `ack.worktree` | 实参 |
@@ -308,15 +311,15 @@ scope 内（design §6 non-goals：不接其余写者）。
 
 | # | 文件:行 | relpath | 决策 |
 |---|---|---|---|
-| 1 | dump.py:638 | `*.handoff.code-workspace`（singlepane ws_file） | **列 uncovered**（§1.2 排除，原样保留裸 `write_text`，不建 facade 调用） |
-| 2 | dump.py:669 | `queue/<task>.singlepane` | **迁 facade**（`ledger_write_text`，kind=`queue.singlepane`） |
-| 3 | dump.py:754 | `ack/<task>.singlepane_busy.txt` | **迁 facade**（kind=`ack.singlepane_busy`） |
-| 4 | dump.py:1267 | `queue/<task>.BLOCKED.md` | **迁 facade**（kind=`queue.BLOCKED.md`） |
-| 5 | dump.py:1315 | `ack/<task>.queued` | **迁 facade**（kind=`ack.queued`） |
-| 6 | dump.py:1865 | `batches/<batch>/_fanin_blocked` | **迁 facade**（kind=`batch.fanin_blocked`） |
-| 7 | dump.py:2153 | `_recovery/orphans-<ts>.json` | **列 uncovered**（§1.2 排除，跨项目全局文件） |
-| 8 | dump.py:2208 | `queue/<task>.BLOCKED.md` | **迁 facade**（kind=`queue.BLOCKED.md`，同 #4） |
-| 9 | dump.py:1252（`touch`） | `queue/<task>.done` | **迁 facade**（`ledger_touch`，kind=`queue.done`） |
+| 1 | dump.py:641 | `*.handoff.code-workspace`（singlepane ws_file） | **列 uncovered**（§1.2 排除，原样保留裸 `write_text`，不建 facade 调用） |
+| 2 | dump.py:672 | `queue/<task>.singlepane` | **迁 facade**（`ledger_write_text`，kind=`queue.singlepane`） |
+| 3 | dump.py:757 | `ack/<task>.singlepane_busy.txt` | **迁 facade**（kind=`ack.singlepane_busy`） |
+| 4 | dump.py:1270 | `queue/<task>.BLOCKED.md` | **迁 facade**（kind=`queue.BLOCKED.md`） |
+| 5 | dump.py:1318 | `ack/<task>.queued` | **迁 facade**（kind=`ack.queued`） |
+| 6 | dump.py:1868 | `batches/<batch>/_fanin_blocked` | **迁 facade**（kind=`batch.fanin_blocked`） |
+| 7 | dump.py:2156 | `_recovery/orphans-<ts>.json` | **列 uncovered**（§1.2 排除，跨项目全局文件） |
+| 8 | dump.py:2211 | `queue/<task>.BLOCKED.md` | **迁 facade**（kind=`queue.BLOCKED.md`，同 #4） |
+| 9 | dump.py:1255（`touch`） | `queue/<task>.done` | **迁 facade**（`ledger_touch`，kind=`queue.done`） |
 
 ## 6. verify 的 expected 计算来源
 
