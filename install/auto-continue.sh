@@ -264,6 +264,9 @@ case "$HANDOFF_LEDGER_TIMEOUT" in ''|*[!0-9]*) HANDOFF_LEDGER_TIMEOUT=10 ;; esac
 # First 16 hex chars of sha256(file) — MUST mirror ledger.content_hash16 (sha256
 # hexdigest[:16]). Prints nothing on any failure → the CLI records content_hash null,
 # which verify() treats as "no hash claim" (its mismatch check skips null) — fail-open.
+# CALL CONTRACT (1b-2 fix1 P2-2): call sites guard with `[ -x "$HANDOFF_LEDGER_BIN" ]`
+# BEFORE the $(...) — the hash exists only to ride on a ledger event, so a machine
+# without the CLI must pay zero extra forks (not even the command-substitution subshell).
 _ledger_hash16() {
     "$HANDOFF_SHA256_CMD" -a 256 "$1" 2>/dev/null | /usr/bin/cut -c1-16
 }
@@ -274,9 +277,12 @@ _ledger_hash16() {
 # explicitly (= $HANDOFF_ROOT, via /usr/bin/env — bash-3.2-safe, no temp-var-on-function
 # hazard) so the event lands in the SAME home the sidecar lives in regardless of
 # launchd's env. stdout muted (never pollute a $(...) capture), stderr → launcher log.
-# Bounded on BOTH paths: the absolute timeout binary when present, else the script's own
-# run_with_timeout bg+poll+kill wrapper (defined further down; bash resolves function
-# calls at CALL time, and the first ledgered write happens deep inside the main loop).
+# HARD-bounded on BOTH paths: the absolute timeout binary (with `-k 3` — TERM at the
+# limit, KILL 3s later, mirroring run_with_timeout's TERM→sleep→KILL and the sweep's
+# `-k 3`; a TERM-ignoring CLI can no longer wedge this path) when present, else the
+# script's own run_with_timeout bg+poll+kill wrapper (defined further down; bash resolves
+# function calls at CALL time, and the first ledgered write happens deep inside the main
+# loop).
 ledger_append() {
     local project="$1" task="$2" kind="$3" op="$4" relpath="$5" chash="${6:-}" reason="${7:-}"
     [ -x "$HANDOFF_LEDGER_BIN" ] || return 0
@@ -286,7 +292,7 @@ ledger_append() {
     [ -n "$chash" ] && set -- "$@" --content-hash "$chash"
     [ -n "$reason" ] && set -- "$@" --delete-reason "$reason"
     if [ -n "${HANDOFF_TIMEOUT_CMD:-}" ]; then
-        "$HANDOFF_TIMEOUT_CMD" "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
+        "$HANDOFF_TIMEOUT_CMD" -k 3 "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
     else
         run_with_timeout "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
     fi
@@ -311,9 +317,13 @@ write_ack() {
     # a registered kind (census "非 kind" precedent, like the log/defer markers) — no event.
     case "$state" in
         spawned|submitted)
-            local _lg_proj; _lg_proj=$(basename "$proj_dir")
-            ledger_append "$_lg_proj" "$task" "ack.$state" "$_ack_op" \
-                "$_lg_proj/ack/$task.$state" "$(_ledger_hash16 "$ack_file")"
+            # 1b-2 fix1 P2-2: the whole emission (basename + hash forks) sits behind the
+            # binary-presence gate — a machine without the CLI pays zero extra forks.
+            if [ -x "$HANDOFF_LEDGER_BIN" ]; then
+                local _lg_proj; _lg_proj=$(basename "$proj_dir")
+                ledger_append "$_lg_proj" "$task" "ack.$state" "$_ack_op" \
+                    "$_lg_proj/ack/$task.$state" "$(_ledger_hash16 "$ack_file")"
+            fi
             ;;
     esac
 }
@@ -2048,8 +2058,10 @@ for PROJ_DIR in "$HANDOFF_ROOT"/*/; do
         LAUNCHED_FILE="$LAUNCHED/$TASK-$TS.txt"
         # HF-v2 1b-2: tombstone hash captured BEFORE the mv erases the relpath (design
         # §3.1 tombstone rule). Empty on a lost race (file already gone) — the failed mv
-        # below then emits nothing (committed-event: record facts only).
-        _uri_prehash=$(_ledger_hash16 "$URI_FILE")
+        # below then emits nothing (committed-event: record facts only). fix1 P2-2: the
+        # gate is checked pre-mv too (zero forks without the CLI); hash timing unchanged.
+        _uri_prehash=""
+        [ -x "$HANDOFF_LEDGER_BIN" ] && _uri_prehash=$(_ledger_hash16 "$URI_FILE")
         if ! mv "$URI_FILE" "$LAUNCHED_FILE" 2>/dev/null; then
             log "SKIP: race lost for project=$PROJECT task=$TASK"
             _post_iter_cleanup
@@ -2381,7 +2393,7 @@ EOF
                         # HF-v2 1b-2: mv-back = launched delete + queue.uri create; pre-hash
                         # before the mv erases the launched relpath; events ONLY on mv success
                         # (the pre-fix bare mv tolerated failure silently — the if preserves that).
-                        _lf_prehash=$(_ledger_hash16 "$LAUNCHED_FILE")
+                        _lf_prehash=""; [ -x "$HANDOFF_LEDGER_BIN" ] && _lf_prehash=$(_ledger_hash16 "$LAUNCHED_FILE")
                         if mv "$LAUNCHED_FILE" "$URI_FILE" 2>/dev/null; then
                             ledger_append "$PROJECT" "$TASK" "launched" "delete" \
                                 "$PROJECT/launched/$TASK-$TS.txt" "$_lf_prehash" "mv-back-to-queue(focus-contended)"
@@ -2583,7 +2595,7 @@ EOF
                 # and mark deferred. The already-open tab stays for audit.
                 # HF-v2 1b-2: mv-back = launched delete + queue.uri create (same contract
                 # as the focus-contended restore above; events only on mv success).
-                _lf_prehash=$(_ledger_hash16 "$LAUNCHED_FILE")
+                _lf_prehash=""; [ -x "$HANDOFF_LEDGER_BIN" ] && _lf_prehash=$(_ledger_hash16 "$LAUNCHED_FILE")
                 if mv "$LAUNCHED_FILE" "$URI_FILE" 2>/dev/null; then
                     ledger_append "$PROJECT" "$TASK" "launched" "delete" \
                         "$PROJECT/launched/$TASK-$TS.txt" "$_lf_prehash" "mv-back-to-queue(re-locked-before-submit)"
@@ -2790,7 +2802,7 @@ EOF
             # site — the coordinator's rough census listed only :2304/:2498; this one was
             # found by the 1b-2 machine enumeration). No 2>/dev/null here pre-fix → the
             # if preserves the original stderr behavior; events only on mv success.
-            _lf_prehash=$(_ledger_hash16 "$LAUNCHED_FILE")
+            _lf_prehash=""; [ -x "$HANDOFF_LEDGER_BIN" ] && _lf_prehash=$(_ledger_hash16 "$LAUNCHED_FILE")
             if mv "$LAUNCHED_FILE" "$URI_FILE"; then
                 ledger_append "$PROJECT" "$TASK" "launched" "delete" \
                     "$PROJECT/launched/$TASK-$TS.txt" "$_lf_prehash" "mv-back-to-queue(open-uri-failed)"

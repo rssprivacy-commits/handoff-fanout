@@ -143,10 +143,41 @@ def test_sweep_notifies_after_three_consecutive_degraded_runs(tmp_path: Path) ->
     assert osa_log.exists(), "expected exactly one notification after the 3rd consecutive DEGRADED"
     assert osa_log.read_text().count("CALLED:") == 1
 
-    # a 4th consecutive DEGRADED run must NOT repeat-notify (no notification spam)
+    # a 4th consecutive DEGRADED run is inside the re-notify interval (default 24) —
+    # no hourly spam; the sustained-alert repeat is pinned by the renotify test below.
     _run_sweep(tmp_path, home, bindir)
     assert _counter_path(home, "proj").read_text().strip() == "4"
     assert osa_log.read_text().count("CALLED:") == 1
+
+
+def test_sweep_renotifies_on_sustained_degraded_at_interval(tmp_path: Path) -> None:
+    """1b-2 fix1 P1-C: the pre-fix `-eq` rang exactly ONCE per saturation — under a
+    permanently-DEGRADED project every LATER real drift was silent forever. Sustained-
+    alert semantics: first ring at the threshold (run 3), then one repeat every
+    $LEDGER_SWEEP_RENOTIFY_EVERY further consecutive DEGRADED runs (here 2 ⇒ runs 5, 7),
+    still silent in between (runs 4, 6), and a clean run resets the cycle."""
+    home = tmp_path / "handoff"
+    (home / "proj" / "ack").mkdir(parents=True)
+    _write_shadow_config(home, ["proj"])
+    degraded = _fake_bin_dir(tmp_path, handoff_output='{"any_degraded": true}')
+    osa_log = tmp_path / "osascript.log"
+
+    expected_rings = {1: 0, 2: 0, 3: 1, 4: 1, 5: 2, 6: 2, 7: 3}
+    for run, rings in expected_rings.items():
+        result = _run_sweep(tmp_path, home, degraded, LEDGER_SWEEP_RENOTIFY_EVERY="2")
+        assert result.returncode == 0, result.stderr
+        got = osa_log.read_text().count("CALLED:") if osa_log.exists() else 0
+        assert got == rings, f"run {run}: expected {rings} rings, got {got}"
+
+    # clean run resets the counter — the NEXT saturation rings at the threshold again.
+    # (_fake_bin_dir stubs share ONE output file — re-create to flip the verdict back.)
+    clean = _fake_bin_dir(tmp_path, handoff_output='{"any_degraded": false}')
+    _run_sweep(tmp_path, home, clean, LEDGER_SWEEP_RENOTIFY_EVERY="2")
+    assert _counter_path(home, "proj").read_text().strip() == "0"
+    degraded = _fake_bin_dir(tmp_path, handoff_output='{"any_degraded": true}')
+    for _ in range(3):
+        _run_sweep(tmp_path, home, degraded, LEDGER_SWEEP_RENOTIFY_EVERY="2")
+    assert osa_log.read_text().count("CALLED:") == 4
 
 
 def test_sweep_resets_counter_on_clean_run(tmp_path: Path) -> None:

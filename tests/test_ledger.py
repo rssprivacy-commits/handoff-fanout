@@ -225,36 +225,48 @@ def test_mixed_ownership_kind_is_unverifiable_not_ok_or_extra(tmp_path: Path) ->
     assert kind_report["uncovered_writers"]
 
 
-def test_launcher_owned_kinds_are_covered_since_1b2(tmp_path: Path) -> None:
-    """1b-2 (launcher slice): ack.spawned/ack.submitted/launched had exactly ONE
-    uncovered writer — install/auto-continue.sh's bash write points — and the launcher
-    now appends committed-events through `handoff ledger append` (absolute path,
-    bounded + fail-open; see docs/ledger-writer-census.md §1.1c). Promoted: they must
-    sit in COVERED_KINDS so verify can actually adjudicate them (the pre-1b-2 shape —
-    UNVERIFIABLE — is pinned by git history, not by this test)."""
+def test_launcher_owned_kinds_covered_since_1b2_except_spawned(tmp_path: Path) -> None:
+    """1b-2 (launcher slice) hooked the launcher's bash write points into
+    `handoff ledger append` and promoted ack.spawned/ack.submitted/launched. 1b-2 fix1's
+    delete-side instruction-text scan then demoted ack.spawned again: watchdog.py:923
+    (`_mark_stale_spawn`, live mode-5) teaches the operator/AI a bare
+    `rm <ack/task.spawned>` — an uncovered DELETE writer, so per AC-1 the whole kind is
+    UNVERIFIABLE (the create-side hookup stands; the promotion was an over-claim).
+    ack.submitted/launched are NOT in that rm line (census §1.1d scan) and stay covered."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
-    for kind in ("ack.spawned", "ack.submitted", "launched"):
+    for kind in ("ack.submitted", "launched"):
         assert kind in ledger.COVERED_KINDS
         assert kind not in ledger.UNVERIFIABLE_KINDS
-    # an on-disk ack file the ledger knows about verifies clean (OK), like any covered kind
-    ack = home / project / "ack" / f"{task}.spawned"
+    assert "ack.spawned" not in ledger.COVERED_KINDS
+    assert "watchdog.py:923" in ledger.UNVERIFIABLE_KINDS["ack.spawned"][0]
+    # a covered launcher kind the ledger knows about verifies clean (OK)
+    ack = home / project / "ack" / f"{task}.submitted"
     ack.parent.mkdir(parents=True)
     ack.write_text("2026-07-06\ndetail\n", encoding="utf-8")
     ref = ledger.LedgerWrite(
-        home=home, project=project, task=task, kind="ack.spawned",
+        home=home, project=project, task=task, kind="ack.submitted",
         writer="auto-continue.sh", source="bash-launcher",
     )
     ledger.record(ref, ack, op=ledger.OP_CREATE, content_hash=ledger.content_hash16(ack.read_bytes()))
     report = ledger.verify(home, project, task)
-    assert report["kinds"]["ack.spawned"]["state"] == ledger.STATE_OK
-    # ...and one the ledger has NO record of is an honest divergence (extra→DEGRADED),
-    # never a silent pass — the exact signal pre-1b-2 stock files will produce.
-    stray = home / project / "ack" / f"{task}.submitted"
+    assert report["kinds"]["ack.submitted"]["state"] == ledger.STATE_OK
+    # ...a covered kind's file the ledger has NO record of is an honest divergence
+    # (extra→DEGRADED), never a silent pass — the pre-1b-2 stock-file signal.
+    stray = home / project / "launched" / f"{task}-123.txt"
+    stray.parent.mkdir(parents=True)
     stray.write_text("2026-07-06\nstray\n", encoding="utf-8")
     report = ledger.verify(home, project, task)
-    assert report["kinds"]["ack.submitted"]["state"] == ledger.STATE_DEGRADED
-    assert report["kinds"]["ack.submitted"]["extra"] == [f"{project}/ack/{task}.submitted"]
+    assert report["kinds"]["launched"]["state"] == ledger.STATE_DEGRADED
+    assert report["kinds"]["launched"]["extra"] == [f"{project}/launched/{task}-123.txt"]
+    # ...while the demoted ack.spawned reports UNVERIFIABLE even for an eventless
+    # on-disk file — never OK, never a discrepancy count (AC-1: no provenance guessing).
+    spawned = home / project / "ack" / f"{task}.spawned"
+    spawned.write_text("2026-07-06\neventless\n", encoding="utf-8")
+    report = ledger.verify(home, project, task)
+    assert report["kinds"]["ack.spawned"]["state"] == ledger.STATE_UNVERIFIABLE
+    assert report["kinds"]["ack.spawned"]["extra"] == []
+    assert report["kinds"]["ack.spawned"]["uncovered_writers"]
 
 
 def test_queue_uri_is_unverifiable_even_on_a_perfectly_clean_round_trip(tmp_path: Path) -> None:
@@ -310,19 +322,20 @@ def test_queue_md_is_covered_after_watchdog_1b_fix(tmp_path: Path) -> None:
     assert kind_report["extra"] == []
 
 
-def test_queue_blocked_md_stays_unverifiable_on_the_one_remaining_out_of_band_writer(
+def test_queue_blocked_md_stays_unverifiable_on_out_of_band_writers(
     tmp_path: Path,
 ) -> None:
     """1b closed watchdog.py's mode-5 orphan write (now threads `ledger=`) AND
     retro_gate.py's bare `open(..., "a")` (now routes through `ledger_append_text()`).
-    templates.py's out-of-band instruction text (prose, not code) is unfixable in-scope,
-    so the kind stays UNVERIFIABLE on that ONE remaining writer — not the two it had
-    before 1b."""
+    Two out-of-band instruction-text writers remain (prose, not code — unfixable
+    in-scope): templates.py's hand-write teaching (create side) and retro_gate.py:479's
+    `rm` teaching (delete side — recorded by the 1b-2 fix1 delete-side scan; the
+    judgment was already UNVERIFIABLE, the note is just complete now)."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
     assert "queue.BLOCKED.md" in ledger.UNVERIFIABLE_KINDS
     assert "queue.BLOCKED.md" not in ledger.COVERED_KINDS
-    assert len(ledger.UNVERIFIABLE_KINDS["queue.BLOCKED.md"]) == 1
+    assert len(ledger.UNVERIFIABLE_KINDS["queue.BLOCKED.md"]) == 2
     path = home / project / "queue" / f"{task}.BLOCKED.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     ledger.ledger_write_text(path, "# blocked", ledger=_ref(home, project, task, "queue.BLOCKED.md"))
@@ -349,21 +362,25 @@ def test_ack_worktree_is_covered_after_worktree_gc_1b_fix(tmp_path: Path) -> Non
     assert kind_report["extra"] == []
 
 
-def test_queue_singlepane_is_covered_after_gc_singlepane_1b_fix(tmp_path: Path) -> None:
-    """1b closed gc_singlepane.py's `_quarantine()` gap — it now calls the new
-    `ledger.ledger_quarantine()` facade (op=quarantine) instead of a bare `shutil.move`,
-    so `queue.singlepane` has no remaining uncovered writer."""
+def test_queue_singlepane_demoted_unverifiable_by_stale_spawn_rm_teaching(tmp_path: Path) -> None:
+    """1b closed gc_singlepane.py's `_quarantine()` gap (that facade fix stands), but
+    1b-2 fix1's delete-side instruction-text scan found a DIFFERENT uncovered writer:
+    watchdog.py:923 (`_mark_stale_spawn`, live mode-5) teaches the operator/AI a bare
+    `rm <queue/task.singlepane>` — per AC-1 any single uncovered possible writer keeps
+    the WHOLE kind UNVERIFIABLE, even on a perfectly clean facade round-trip (mirrors
+    the queue.uri pin above)."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
-    assert "queue.singlepane" in ledger.COVERED_KINDS
-    assert "queue.singlepane" not in ledger.UNVERIFIABLE_KINDS
+    assert "queue.singlepane" not in ledger.COVERED_KINDS
+    assert "watchdog.py:923" in ledger.UNVERIFIABLE_KINDS["queue.singlepane"][0]
     path = home / project / "queue" / f"{task}.singlepane"
     path.parent.mkdir(parents=True, exist_ok=True)
     ledger.ledger_write_text(path, "v1", ledger=_ref(home, project, task, "queue.singlepane"))
     report = ledger.verify(home, project, task)
     kind_report = report["kinds"]["queue.singlepane"]
-    assert kind_report["state"] == ledger.STATE_OK
+    assert kind_report["state"] == ledger.STATE_UNVERIFIABLE
     assert kind_report["extra"] == []
+    assert kind_report["uncovered_writers"]
 
 
 def test_batch_fanin_triggered_is_covered_after_watchdog_1b_fix(tmp_path: Path) -> None:
@@ -1337,3 +1354,171 @@ def test_cli_verify_task_and_all_are_mutually_exclusive() -> None:
 def test_cli_verify_requires_task_or_all() -> None:
     with pytest.raises(SystemExit):
         ledger._build_parser().parse_args(["verify", "--project", "demo"])
+
+
+# ─── 1b-2 fix1 P1-B: baseline snapshot (migration-noise real fix) ─────────────────
+
+
+def _stock_file(home: Path, rel: str, content: str = "stock\n") -> Path:
+    """An on-disk sidecar with NO ledger event — the pre-enablement breadcrumb shape."""
+    p = home / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    return p
+
+
+def test_baseline_clears_pre_enablement_saturation(tmp_path: Path) -> None:
+    """The P1-B integration pin: stock covered-kind files with no events saturate verify
+    at extra→DEGRADED forever (no automatic decay — prune.py excludes .spawned/.submitted
+    and never touches launched/; handle_cleanup_orphan is dry-run). One `baseline` run
+    backfills honest snapshot events and the saturation clears to OK."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    _stock_file(home, f"{project}/ack/t1.submitted")
+    _stock_file(home, f"{project}/launched/t1-42.txt")
+    _stock_file(home, f"{project}/queue/t2.md")
+
+    before = ledger.verify_all(home, project)
+    assert before["summary"]["ack.submitted"]["any_degraded"] is True
+    assert before["summary"]["launched"]["any_degraded"] is True
+    assert before["summary"]["queue.md"]["any_degraded"] is True
+
+    result = ledger.baseline(home, project)
+    assert result["appended"] == 3
+
+    after = ledger.verify_all(home, project)
+    assert after["summary"]["ack.submitted"]["any_degraded"] is False
+    assert after["summary"]["launched"]["any_degraded"] is False
+    assert after["summary"]["queue.md"]["any_degraded"] is False
+    assert after["tasks"]["t1"]["kinds"]["ack.submitted"]["state"] == ledger.STATE_OK
+    # honesty contract: the backfilled events are permanently marked as snapshots,
+    # never witnessed writes — and verify surfaces the count to reviewers.
+    assert after["tasks"]["t1"]["events_by_source"] == {"baseline-snapshot": 2}
+    for e in ledger.tail(home, project, 10):
+        assert e["source"] == "baseline-snapshot"
+        assert e["writer"] == "ledger-baseline"
+        assert e["op"] == ledger.OP_CREATE
+
+
+def test_baseline_is_idempotent(tmp_path: Path) -> None:
+    home = tmp_path / "handoff"
+    project = "demo"
+    _stock_file(home, f"{project}/ack/t1.submitted")
+    first = ledger.baseline(home, project)
+    assert first["appended"] == 1
+    second = ledger.baseline(home, project)
+    assert second["appended"] == 0
+    assert second["skipped"] >= 1
+    # physically clean too: exactly one event line, not a growing duplicate tail
+    assert len(ledger.tail(home, project, 100)) == 1
+
+
+def test_baseline_never_papers_over_a_deleted_but_present_divergence(tmp_path: Path) -> None:
+    """A relpath with ANY event history — even a delete tombstone — is skipped: the
+    ledger says deleted, the file exists ⇒ that is real post-observation drift and must
+    STAY extra→DEGRADED (baselining it away would forge an OK for an uncovered write)."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    path = home / project / "ack" / f"{task}.submitted"
+    ref = ledger.LedgerWrite(
+        home=home, project=project, task=task, kind="ack.submitted",
+        writer="auto-continue.sh", source="bash-launcher",
+    )
+    path.parent.mkdir(parents=True)
+    path.write_text("v1", encoding="utf-8")
+    ledger.record(ref, path, op=ledger.OP_CREATE, content_hash=ledger.content_hash16(b"v1"))
+    ledger.ledger_unlink(path, ledger=ref)          # honest delete tombstone
+    path.write_text("resurrected", encoding="utf-8")  # out-of-band re-creation
+
+    result = ledger.baseline(home, project)
+    assert result["appended"] == 0  # tombstoned relpath is NOT backfilled
+
+    report = ledger.verify(home, project, task)
+    assert report["kinds"]["ack.submitted"]["state"] == ledger.STATE_DEGRADED
+    assert report["kinds"]["ack.submitted"]["extra"] == [f"{project}/ack/{task}.submitted"]
+
+
+def test_baseline_backfills_unverifiable_kinds_too_without_changing_their_state(tmp_path: Path) -> None:
+    """Scope = the full censused scan (covered AND unverifiable): an UNVERIFIABLE kind's
+    baseline event is inert for today's verdict but keeps a FUTURE promotion from
+    re-saturating. The verdict stays UNVERIFIABLE (AC-1 classification is untouched)."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    _stock_file(home, f"{project}/ack/{task}.spawned")
+    result = ledger.baseline(home, project)
+    assert result["appended"] == 1
+    report = ledger.verify(home, project, task)
+    assert report["kinds"]["ack.spawned"]["state"] == ledger.STATE_UNVERIFIABLE
+    assert ledger.tail(home, project, 10)[0]["kind"] == "ack.spawned"
+
+
+def test_cli_baseline_gated_by_shadow_projects(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Same gate as `append`: not opted in ⇒ refuse (exit 1, zero events); opted in ⇒
+    backfill runs and reports its counts."""
+    home = tmp_path / "handoff"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    _stock_file(home, "demo/ack/t1.submitted")
+
+    (home / "config.json").write_text('{"ledger_shadow_projects": []}', encoding="utf-8")
+    assert ledger.main(["baseline", "--project", "demo"]) == 1
+    assert "refused" in capsys.readouterr().err
+    assert ledger.tail(home, "demo", 10) == []
+
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+    assert ledger.main(["baseline", "--project", "demo"]) == 0
+    out = capsys.readouterr().out
+    assert "appended=1" in out
+    assert len(ledger.tail(home, "demo", 10)) == 1
+
+
+def test_cli_append_cannot_claim_baseline_snapshot_source(tmp_path: Path, monkeypatch) -> None:
+    """Anti-forgery: `ledger append --source baseline-snapshot` must be rejected at the
+    parser layer — a baseline claim can only be minted by the baseline subcommand."""
+    home = tmp_path / "handoff"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        ledger.main(
+            [
+                "append", "--project", "demo", "--task", "t1", "--kind", "ack.queued",
+                "--op", "create", "--relpath", "demo/ack/t1.queued",
+                "--source", "baseline-snapshot",
+            ]
+        )
+    assert exc.value.code == 2
+    assert ledger.tail(home, "demo", 10) == []
+
+
+# ─── 1b-2 fix1 P2-4: events_by_source (full minting-surface visibility) ───────────
+
+
+def test_events_by_source_counts_raw_lines_including_superseded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """manual_events folds to last-event-per-relpath, so a forged manual event vanishes
+    from it the moment a facade write supersedes it — events_by_source counts RAW lines
+    and keeps the full minting surface visible to a reviewer."""
+    home = tmp_path / "handoff"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+    project, task = "demo", "t1"
+    path = home / project / "ack" / f"{task}.queued"
+    ref = _ref(home, project, task, "ack.queued")
+
+    ledger.record(ref, path, op=ledger.OP_CREATE, content_hash="aaa")
+    rc = ledger.main(
+        [
+            "append", "--project", project, "--task", task, "--kind", "ack.queued",
+            "--op", "update", "--relpath", f"{project}/ack/{task}.queued",
+            "--content-hash", "f0f0f0f0",
+        ]
+    )
+    assert rc == 0
+    ledger.record(ref, path, op=ledger.OP_UPDATE, content_hash="bbb")  # supersedes the forge
+
+    report = ledger.verify(home, project, task)
+    assert report["manual_events"] == 0  # folded away — insufficient alone (the P2-4 point)
+    assert report["events_by_source"] == {"python": 2, "cli-manual": 1}
