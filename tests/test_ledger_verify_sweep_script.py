@@ -77,6 +77,57 @@ def test_sweep_script_is_valid_bash() -> None:
     assert rc.returncode == 0, rc.stderr
 
 
+def test_sweep_shebang_is_bash_not_zsh() -> None:
+    """1b-2 部署前隐患修 #1 regression pin: zsh sources ~/.zshenv on EVERY invocation and
+    the owner's ~/.zshenv unconditionally exports HANDOFF_HOME — a zsh shebang silently
+    overrides a caller-supplied custom home (test isolation / any non-live invocation).
+    bash reads no rc files non-interactively."""
+    first = SCRIPT.read_text(encoding="utf-8").splitlines()[0]
+    assert first == "#!/bin/bash", first
+
+
+def test_sweep_notify_falls_back_to_stdout_without_osascript(tmp_path: Path) -> None:
+    """1b-2 部署前隐患修 #2: on a host without osascript (Linux/no-GUI) the DEGRADED
+    notification must degrade to a stdout warning — never vanish silently. Driven via
+    the LEDGER_SWEEP_OSASCRIPT env override (a name that resolves nowhere), so the real
+    /usr/bin/osascript on a mac test host is never consulted (no popup)."""
+    home = tmp_path / "handoff"
+    (home / "proj" / "ack").mkdir(parents=True)
+    _write_shadow_config(home, ["proj"])
+    bindir = _fake_bin_dir(tmp_path, handoff_output='{"any_degraded": true}')
+    osa_log = tmp_path / "osascript.log"
+
+    result = None
+    for _ in range(3):
+        result = _run_sweep(
+            tmp_path, home, bindir, LEDGER_SWEEP_OSASCRIPT="definitely-not-osascript-xyz"
+        )
+        assert result.returncode == 0, result.stderr
+
+    assert result is not None
+    assert "notify: proj DEGRADED x3" in result.stdout
+    assert "stdout fallback" in result.stdout
+    assert not osa_log.exists(), "the PATH osascript stub must NOT be consulted when the override is set"
+
+
+def test_sweep_launchd_plist_artifact_is_deliverable() -> None:
+    """§2.6: the delivered (NOT installed) launchd plist parses, runs the sweep via
+    /bin/bash (the shebang fix's twin), and pins an ABSOLUTE HANDOFF_BIN (launchd's
+    minimal PATH has no handoff console-script — a bare name would make the hourly
+    daemon silently no-op on its own `command -v` fail-safe)."""
+    plist = SCRIPT.parent / "dharmaxis.ledger-verify-sweep.plist"
+    assert plist.exists()
+    body = plist.read_text(encoding="utf-8")
+    assert "<string>/bin/bash</string>" in body
+    assert "ledger-verify-sweep.sh" in body
+    assert "<key>HANDOFF_BIN</key>" in body
+    assert "<string>/opt/homebrew/Caskroom/miniforge/base/bin/handoff</string>" in body
+    plutil = Path("/usr/bin/plutil")
+    if plutil.exists():  # macOS host — actually lint it
+        rc = subprocess.run([str(plutil), "-lint", str(plist)], capture_output=True, text=True)
+        assert rc.returncode == 0, rc.stdout + rc.stderr
+
+
 def test_sweep_notifies_after_three_consecutive_degraded_runs(tmp_path: Path) -> None:
     home = tmp_path / "handoff"
     (home / "proj" / "ack").mkdir(parents=True)

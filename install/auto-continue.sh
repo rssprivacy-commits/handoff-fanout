@@ -242,14 +242,80 @@ AUTOCLOSED=0
 DEFERRED=0
 shopt -s nullglob
 
+# ── HF-v2 1b-2: shadow event ledger — bash write points → `handoff ledger append` ──
+# (design audits/hf-v2-evolution-design.md v3.3 §3.1 + §4 1b row; census
+# docs/ledger-writer-census.md "launcher 写点表"). The launcher's kind-relevant sidecar
+# writes — write_ack's .spawned/.submitted + the queue/<task>.uri ↔ launched/<task>-<ts>.txt
+# mv pair — double-write a committed-event into $HANDOFF_ROOT/<project>/ledger/events.jsonl
+# via the handoff CLI, by ABSOLUTE path (the launchd environment has no handoff
+# console-script on PATH — R1 measured 25 write points silently swallowing
+# command-not-found under a bare `handoff`).
+# 🔴 FAIL-OPEN IRON RULE (this slice's core invariant, = the python side's "账本绝不阻断
+# 主流程"): every call is hard-bounded (timeout) AND fully swallowed (|| true at the
+# single chokepoint below) — a missing / hung / refusing handoff binary leaves launcher
+# behavior byte-identical. The ledger_shadow_projects gate lives INSIDE the CLI
+# (config.json), so a not-opted-in project's refusal (exit 1) is the expected cheap
+# no-op — that gate IS the launcher-side kill switch, no launcher change needed to turn
+# the double-write off.
+HANDOFF_LEDGER_BIN="${HANDOFF_LEDGER_BIN:-/opt/homebrew/Caskroom/miniforge/base/bin/handoff}"
+HANDOFF_LEDGER_TIMEOUT="${HANDOFF_LEDGER_TIMEOUT:-10}"
+case "$HANDOFF_LEDGER_TIMEOUT" in ''|*[!0-9]*) HANDOFF_LEDGER_TIMEOUT=10 ;; esac
+
+# First 16 hex chars of sha256(file) — MUST mirror ledger.content_hash16 (sha256
+# hexdigest[:16]). Prints nothing on any failure → the CLI records content_hash null,
+# which verify() treats as "no hash claim" (its mismatch check skips null) — fail-open.
+_ledger_hash16() {
+    "$HANDOFF_SHA256_CMD" -a 256 "$1" 2>/dev/null | /usr/bin/cut -c1-16
+}
+
+# ledger_append <project> <task> <kind> <op> <relpath> <content_hash|""> [delete_reason]
+# COMMITTED-EVENT semantics (design §3.1): call ONLY after the sidecar write/mv it
+# records has already succeeded — record facts, never intent. HANDOFF_HOME is injected
+# explicitly (= $HANDOFF_ROOT, via /usr/bin/env — bash-3.2-safe, no temp-var-on-function
+# hazard) so the event lands in the SAME home the sidecar lives in regardless of
+# launchd's env. stdout muted (never pollute a $(...) capture), stderr → launcher log.
+# Bounded on BOTH paths: the absolute timeout binary when present, else the script's own
+# run_with_timeout bg+poll+kill wrapper (defined further down; bash resolves function
+# calls at CALL time, and the first ledgered write happens deep inside the main loop).
+ledger_append() {
+    local project="$1" task="$2" kind="$3" op="$4" relpath="$5" chash="${6:-}" reason="${7:-}"
+    [ -x "$HANDOFF_LEDGER_BIN" ] || return 0
+    set -- /usr/bin/env HANDOFF_HOME="$HANDOFF_ROOT" "$HANDOFF_LEDGER_BIN" ledger append \
+        --project "$project" --task "$task" --kind "$kind" --op "$op" --relpath "$relpath" \
+        --source bash-launcher --writer auto-continue.sh
+    [ -n "$chash" ] && set -- "$@" --content-hash "$chash"
+    [ -n "$reason" ] && set -- "$@" --delete-reason "$reason"
+    if [ -n "${HANDOFF_TIMEOUT_CMD:-}" ]; then
+        "$HANDOFF_TIMEOUT_CMD" "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
+    else
+        run_with_timeout "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
+    fi
+    return 0
+}
+
 # 2026-05-28 codex audit blind-spot #4 修复:
 # 写 ack 文件给「spawn-new-session」skill 读, 让 AI 能验证 spawn 是否真发生
 # (dump-handoff.py 写 ack/<task>.queued / 本脚本写 .spawned / .submitted / .failed)
 write_ack() {
     local proj_dir="$1"; local task="$2"; local state="$3"; local detail="${4:-}"
     local ack_dir="$proj_dir/ack"
+    local ack_file="$ack_dir/$task.$state"
+    # HF-v2 1b-2: pre-write existence decides the ledger op (create vs 覆写=update) —
+    # read while the pre-overwrite file is still observable.
+    local _ack_op="create"
+    [ -f "$ack_file" ] && _ack_op="update"
     mkdir -p "$ack_dir" 2>/dev/null
-    printf '%s\n%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$detail" > "$ack_dir/$task.$state"
+    printf '%s\n%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$detail" > "$ack_file" || return
+    # HF-v2 1b-2: .spawned/.submitted are census kinds (ack.spawned/ack.submitted) —
+    # ledger AFTER the ack write succeeded (committed-event). .failed is deliberately NOT
+    # a registered kind (census "非 kind" precedent, like the log/defer markers) — no event.
+    case "$state" in
+        spawned|submitted)
+            local _lg_proj; _lg_proj=$(basename "$proj_dir")
+            ledger_append "$_lg_proj" "$task" "ack.$state" "$_ack_op" \
+                "$_lg_proj/ack/$task.$state" "$(_ledger_hash16 "$ack_file")"
+            ;;
+    esac
 }
 
 # req2 (sw-place-at-spawn): after a CONFIRMED submit, best-effort tile the just-spawned window via
@@ -1980,11 +2046,22 @@ for PROJ_DIR in "$HANDOFF_ROOT"/*/; do
         # Atomic claim
         TS=$(date +%s%N)
         LAUNCHED_FILE="$LAUNCHED/$TASK-$TS.txt"
+        # HF-v2 1b-2: tombstone hash captured BEFORE the mv erases the relpath (design
+        # §3.1 tombstone rule). Empty on a lost race (file already gone) — the failed mv
+        # below then emits nothing (committed-event: record facts only).
+        _uri_prehash=$(_ledger_hash16 "$URI_FILE")
         if ! mv "$URI_FILE" "$LAUNCHED_FILE" 2>/dev/null; then
             log "SKIP: race lost for project=$PROJECT task=$TASK"
             _post_iter_cleanup
             continue
         fi
+        # HF-v2 1b-2: ONE atomic mv = TWO ledger events (queue.uri delete + launched
+        # create). mv preserves bytes, so the pre-mv hash is exactly the launched file's
+        # content hash too — no re-read needed.
+        ledger_append "$PROJECT" "$TASK" "queue.uri" "delete" \
+            "$PROJECT/queue/$TASK.uri" "$_uri_prehash" "mv-to-launched(dispatch-claim)"
+        ledger_append "$PROJECT" "$TASK" "launched" "create" \
+            "$PROJECT/launched/$TASK-$TS.txt" "$_uri_prehash"
         # Consuming the .uri clears any prior defer marker for this task.
         rm -f "$QUEUE/$TASK.deferred" 2>/dev/null
 
@@ -2301,7 +2378,16 @@ EOF
                         fi
                         printf 'count=%s\nfirst_epoch=%s\n' "$_fc_count" "$_fc_first" > "$FOCUS_MARKER"
                         # hand the intent back for the next tick (the L"re-locked" precedent below)
-                        mv "$LAUNCHED_FILE" "$URI_FILE" 2>/dev/null
+                        # HF-v2 1b-2: mv-back = launched delete + queue.uri create; pre-hash
+                        # before the mv erases the launched relpath; events ONLY on mv success
+                        # (the pre-fix bare mv tolerated failure silently — the if preserves that).
+                        _lf_prehash=$(_ledger_hash16 "$LAUNCHED_FILE")
+                        if mv "$LAUNCHED_FILE" "$URI_FILE" 2>/dev/null; then
+                            ledger_append "$PROJECT" "$TASK" "launched" "delete" \
+                                "$PROJECT/launched/$TASK-$TS.txt" "$_lf_prehash" "mv-back-to-queue(focus-contended)"
+                            ledger_append "$PROJECT" "$TASK" "queue.uri" "create" \
+                                "$PROJECT/queue/$TASK.uri" "$_lf_prehash"
+                        fi
                         defer_uri "$PROJ_DIR" "$QUEUE" "$TASK" "focus-contended"
                         _post_iter_cleanup
                         continue
@@ -2495,7 +2581,15 @@ EOF
                 write_ack "$PROJ_DIR" "$TASK" "failed" "screen not confirmed unlocked before submit Enter (rc=$_SRC)"
                 # R2 P1: restore the .uri so a later (unlocked) tick can retry,
                 # and mark deferred. The already-open tab stays for audit.
-                mv "$LAUNCHED_FILE" "$URI_FILE" 2>/dev/null
+                # HF-v2 1b-2: mv-back = launched delete + queue.uri create (same contract
+                # as the focus-contended restore above; events only on mv success).
+                _lf_prehash=$(_ledger_hash16 "$LAUNCHED_FILE")
+                if mv "$LAUNCHED_FILE" "$URI_FILE" 2>/dev/null; then
+                    ledger_append "$PROJECT" "$TASK" "launched" "delete" \
+                        "$PROJECT/launched/$TASK-$TS.txt" "$_lf_prehash" "mv-back-to-queue(re-locked-before-submit)"
+                    ledger_append "$PROJECT" "$TASK" "queue.uri" "create" \
+                        "$PROJECT/queue/$TASK.uri" "$_lf_prehash"
+                fi
                 defer_uri "$PROJ_DIR" "$QUEUE" "$TASK" "re-locked-before-submit"
                 # mp-locate-return P2-live-1: no _RETURN_DISPATCHED set here → the return jump is
                 # suppressed by the positive gate below (nothing truly dispatched; .uri restored for retry).
@@ -2692,7 +2786,17 @@ EOF
         else
             log "FAIL: open URI failed for project=$PROJECT task=$TASK, restoring"
             write_ack "$PROJ_DIR" "$TASK" "failed" "open URI failed, restored to queue"
-            mv "$LAUNCHED_FILE" "$URI_FILE"
+            # HF-v2 1b-2: mv-back = launched delete + queue.uri create (third restore
+            # site — the coordinator's rough census listed only :2304/:2498; this one was
+            # found by the 1b-2 machine enumeration). No 2>/dev/null here pre-fix → the
+            # if preserves the original stderr behavior; events only on mv success.
+            _lf_prehash=$(_ledger_hash16 "$LAUNCHED_FILE")
+            if mv "$LAUNCHED_FILE" "$URI_FILE"; then
+                ledger_append "$PROJECT" "$TASK" "launched" "delete" \
+                    "$PROJECT/launched/$TASK-$TS.txt" "$_lf_prehash" "mv-back-to-queue(open-uri-failed)"
+                ledger_append "$PROJECT" "$TASK" "queue.uri" "create" \
+                    "$PROJECT/queue/$TASK.uri" "$_lf_prehash"
+            fi
         fi
 
         # post-iteration: re-lock if WE unlocked + stop caffeinate + release mutex.

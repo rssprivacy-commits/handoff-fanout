@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  dharmaxis.ledger-verify-sweep — HF-v2 Phase 1b hourly `handoff ledger verify - -all`
+  advisory sweep (design audits/hf-v2-evolution-design.md v3.3 §3.1). Style mirrors the
+  live dharmaxis.worker-autoclose-sweep precedent (~/Library/LaunchAgents/), with two
+  deliberate differences:
+    * /bin/bash (NOT /bin/zsh): install/ledger-verify-sweep.sh is a bash script — zsh
+      sources ~/.zshenv on EVERY invocation and its unconditional `export HANDOFF_HOME`
+      would override a caller-supplied custom home (the 1b-2 hazard fix #1).
+    * HANDOFF_BIN is pinned ABSOLUTE: launchd's PATH is minimal (/usr/bin:/bin:...), so a
+      bare `handoff` would fail the sweep's `command -v` probe and the daemon would
+      silently no-op every hour (fail-safe, but pointless). Same rationale as the
+      launcher's absolute-path ledger CLI calls (launchd PATH has no console-script).
+
+  INSTALL (deliberate coordinator step, post-review — the 1b-2 worker delivers this file
+  only, never loads it):
+    cp install/ledger-verify-sweep.sh ~/.claude-handoff/supervisor-monitor/ledger-verify-sweep.sh
+    cp install/dharmaxis.ledger-verify-sweep.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dharmaxis.ledger-verify-sweep.plist
+  VERIFY:
+    launchctl kickstart -p gui/$(id -u)/dharmaxis.ledger-verify-sweep
+    tail -20 ~/.claude-handoff/ledger-verify-sweep.log   # expect "[ledger-sweep ...] begin/done"
+  UNINSTALL:
+    launchctl bootout gui/$(id -u)/dharmaxis.ledger-verify-sweep
+    rm ~/Library/LaunchAgents/dharmaxis.ledger-verify-sweep.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dharmaxis.ledger-verify-sweep</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/chenmingzhong/.claude-handoff/supervisor-monitor/ledger-verify-sweep.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HANDOFF_HOME</key>
+    <string>/Users/chenmingzhong/.claude-handoff</string>
+    <key>HANDOFF_BIN</key>
+    <string>/opt/homebrew/Caskroom/miniforge/base/bin/handoff</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>/Users/chenmingzhong/.claude-handoff/ledger-verify-sweep.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/chenmingzhong/.claude-handoff/ledger-verify-sweep.log</string>
+</dict>
+</plist>

@@ -225,21 +225,44 @@ def test_mixed_ownership_kind_is_unverifiable_not_ok_or_extra(tmp_path: Path) ->
     assert kind_report["uncovered_writers"]
 
 
-def test_launcher_owned_kinds_are_unverifiable(tmp_path: Path) -> None:
+def test_launcher_owned_kinds_are_covered_since_1b2(tmp_path: Path) -> None:
+    """1b-2 (launcher slice): ack.spawned/ack.submitted/launched had exactly ONE
+    uncovered writer — install/auto-continue.sh's bash write points — and the launcher
+    now appends committed-events through `handoff ledger append` (absolute path,
+    bounded + fail-open; see docs/ledger-writer-census.md §1.1c). Promoted: they must
+    sit in COVERED_KINDS so verify can actually adjudicate them (the pre-1b-2 shape —
+    UNVERIFIABLE — is pinned by git history, not by this test)."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
-    for kind in ("ack.spawned", "ack.submitted"):
-        assert ledger.UNVERIFIABLE_KINDS[kind]
+    for kind in ("ack.spawned", "ack.submitted", "launched"):
+        assert kind in ledger.COVERED_KINDS
+        assert kind not in ledger.UNVERIFIABLE_KINDS
+    # an on-disk ack file the ledger knows about verifies clean (OK), like any covered kind
+    ack = home / project / "ack" / f"{task}.spawned"
+    ack.parent.mkdir(parents=True)
+    ack.write_text("2026-07-06\ndetail\n", encoding="utf-8")
+    ref = ledger.LedgerWrite(
+        home=home, project=project, task=task, kind="ack.spawned",
+        writer="auto-continue.sh", source="bash-launcher",
+    )
+    ledger.record(ref, ack, op=ledger.OP_CREATE, content_hash=ledger.content_hash16(ack.read_bytes()))
     report = ledger.verify(home, project, task)
-    assert report["kinds"]["ack.spawned"]["state"] == ledger.STATE_UNVERIFIABLE
-    assert report["kinds"]["ack.submitted"]["state"] == ledger.STATE_UNVERIFIABLE
+    assert report["kinds"]["ack.spawned"]["state"] == ledger.STATE_OK
+    # ...and one the ledger has NO record of is an honest divergence (extra→DEGRADED),
+    # never a silent pass — the exact signal pre-1b-2 stock files will produce.
+    stray = home / project / "ack" / f"{task}.submitted"
+    stray.write_text("2026-07-06\nstray\n", encoding="utf-8")
+    report = ledger.verify(home, project, task)
+    assert report["kinds"]["ack.submitted"]["state"] == ledger.STATE_DEGRADED
+    assert report["kinds"]["ack.submitted"]["extra"] == [f"{project}/ack/{task}.submitted"]
 
 
 def test_queue_uri_is_unverifiable_even_on_a_perfectly_clean_round_trip(tmp_path: Path) -> None:
-    """P1-3 fix: queue.uri is mixed-ownership (install/auto-continue.sh `mv`s it out to
-    launched/ on dispatch and back on retry — a fourth, out-of-band writer python cannot
-    see) — it must report UNVERIFIABLE even when the python-side ledger and the on-disk
-    file agree perfectly (a real dump/spawn E2E must never show it as OK; see DoD #2)."""
+    """P1-3 fix, reason updated by 1b-2: the launcher's mv (both directions) is NOW
+    instrumented, but prune.py's terminal-task cleanup bare-unlinks queue/<task>.uri
+    (SIDECAR_EXTS includes "uri") and stays outside the 1b-2 slice — one uncovered
+    delete writer keeps the WHOLE kind UNVERIFIABLE even when the python-side ledger and
+    the on-disk file agree perfectly (AC-1: 禁凑 covered; see census §1.1/§1.1c)."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
     path = home / project / "queue" / f"{task}.uri"
@@ -1061,6 +1084,102 @@ def test_cli_append_succeeds_when_project_shadow_enabled_and_forces_manual_sourc
     report = ledger.verify(home, "demo", "t1")
     # P2-7: visible, but does not change the (queue.uri is UNVERIFIABLE regardless) state.
     assert report["manual_events"] == 1
+
+
+def test_cli_append_rejects_source_and_writer_outside_whitelist(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """1b-2: ``--source``/``--writer`` are CLOSED argparse whitelists — "python" (and any
+    free string) must be rejected at the parser layer (SystemExit 2), never recorded. The
+    anti-forgery invariant: ``source: "python"`` stays reserved for the real facade
+    chokepoints; the CLI can only ever claim cli-manual or bash-launcher provenance."""
+    home = tmp_path / "handoff"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+
+    base = [
+        "append",
+        "--project", "demo",
+        "--task", "t1",
+        "--kind", "ack.spawned",
+        "--op", "create",
+        "--relpath", "demo/ack/t1.spawned",
+    ]
+    for extra in (
+        ["--source", "python"],          # reserved for the real facades — must be unclaimable
+        ["--source", "anything-else"],
+        ["--writer", "python"],
+        ["--writer", "dump.py"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            ledger.main(base + extra)
+        assert exc.value.code == 2, extra
+    assert ledger.tail(home, "demo", 10) == []  # nothing was recorded by any rejected call
+
+
+def test_cli_append_bash_launcher_source_writer_and_delete_reason(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """1b-2 launcher contract: ``--source bash-launcher --writer auto-continue.sh`` (the
+    whitelisted machine identity) + ``--delete-reason`` (mv tombstone semantics) all land
+    on the event; a bash-launcher event is NOT counted as a manual (hand-forged) event."""
+    home = tmp_path / "handoff"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+
+    rc = ledger.main(
+        [
+            "append",
+            "--project", "demo",
+            "--task", "t1",
+            "--kind", "queue.uri",
+            "--op", "delete",
+            "--relpath", "demo/queue/t1.uri",
+            "--content-hash", "deadbeefdeadbeef",
+            "--source", "bash-launcher",
+            "--writer", "auto-continue.sh",
+            "--delete-reason", "mv-to-launched(dispatch-claim)",
+        ]
+    )
+    assert rc == 0
+    events = ledger.tail(home, "demo", 10)
+    assert events[0]["source"] == "bash-launcher"
+    assert events[0]["writer"] == "auto-continue.sh"
+    assert events[0]["delete_reason"] == "mv-to-launched(dispatch-claim)"
+    assert events[0]["op"] == "delete"
+
+    report = ledger.verify(home, "demo", "t1")
+    assert report["manual_events"] == 0  # machine provenance ≠ hand-forged
+
+
+def test_cli_append_default_path_has_no_delete_reason_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """1b-2 zero-behavior-change pin: an append WITHOUT the new flags produces an event
+    byte-shape-identical to pre-1b-2 — cli-manual/cli-manual and NO delete_reason key
+    (record() only sets the key when a reason is passed)."""
+    home = tmp_path / "handoff"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+
+    rc = ledger.main(
+        [
+            "append",
+            "--project", "demo",
+            "--task", "t1",
+            "--kind", "queue.uri",
+            "--op", "update",
+            "--relpath", "demo/queue/t1.uri",
+        ]
+    )
+    assert rc == 0
+    events = ledger.tail(home, "demo", 10)
+    assert events[0]["writer"] == "cli-manual"
+    assert events[0]["source"] == "cli-manual"
+    assert "delete_reason" not in events[0]
 
 
 def test_cli_probe_reports_failure_exit_code(tmp_path: Path, monkeypatch) -> None:

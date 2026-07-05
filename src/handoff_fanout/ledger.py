@@ -86,6 +86,17 @@ COVERED_KINDS: frozenset[str] = frozenset(
         "batch.corrupted",
         "batch.fanin_env",
         "batch.fanin_triggered",
+        # 1b-2 (census "launcher 写点表"): these 3 kinds' ONLY uncovered writer was
+        # install/auto-continue.sh (bash) — write_ack's `>` overwrite for the two ack
+        # kinds, the queue.uri↔launched mv pair's launched side. The launcher now
+        # appends committed-events through `handoff ledger append` by absolute path
+        # (bounded + `|| true` fail-open at every call site; --source bash-launcher).
+        # Their delete side was already covered (dump.py handle_cleanup_orphan via
+        # ledger_unlink; launched's mv-back delete is instrumented too). Promoted from
+        # UNVERIFIABLE now that every known possible writer for each is covered.
+        "ack.spawned",
+        "ack.submitted",
+        "launched",
     }
 )
 
@@ -93,9 +104,6 @@ COVERED_KINDS: frozenset[str] = frozenset(
 UNVERIFIABLE_KINDS: dict[str, list[str]] = {
     "queue.heartbeat": ["out-of-band: templates.py teaches the AI session a bare `touch`"],
     "batch.sub.heartbeat": ["out-of-band: templates.py teaches the AI session a bare `touch`"],
-    "ack.spawned": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
-    "ack.submitted": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
-    "launched": ["out-of-band: install/auto-continue.sh (bash, 1b)"],
     # P1-alpha (fix3) — 1b closed the codex_audit.py python-uncovered writer (succession
     # relay now routes through ledger_write_text()); the two out-of-band instruction-text
     # writers below are prompt/brief text, not code, and stay unfixable in-scope.
@@ -112,14 +120,17 @@ UNVERIFIABLE_KINDS: dict[str, list[str]] = {
         "the operator/AI session `touch {batch_dir}/{sub_id}.blocked` (the give-up path "
         "that triggers degraded fan-in) — never routed through the facade",
     ],
-    # Mixed ownership (design v3.3 §0/§1.2): python (dump.py/spawn.py, and now watchdog.py's
-    # degraded fan-in path — 1b fix) creates/updates/deletes it via the facade, but
-    # install/auto-continue.sh (bash, out-of-band, deferred to 1b-2) ALSO consumes it —
-    # `mv "$URI_FILE" "$LAUNCHED_FILE"` on dispatch, and restores it via `mv
-    # "$LAUNCHED_FILE" "$URI_FILE"` on a retry/defer path. That single out-of-band writer
-    # is enough (AC-1: any uncovered possible writer forces the WHOLE kind UNVERIFIABLE).
+    # Mixed ownership (design v3.3 §0/§1.2): python (dump.py/spawn.py/watchdog.py — 1b)
+    # covers create/update/delete via the facade, and 1b-2 instrumented the launcher's
+    # mv BOTH ways (dispatch claim + all 3 restore paths, see census "launcher 写点表").
+    # The kind still cannot be promoted: prune.py's terminal-task cleanup bare-unlinks
+    # queue/<task>.uri (prune.py `f.unlink(missing_ok=True)`, SIDECAR_EXTS includes
+    # "uri") and prune.py is outside the 1b-2 slice's allowed-files scope — one
+    # uncovered delete writer forces the WHOLE kind UNVERIFIABLE (AC-1; 禁凑 covered).
     "queue.uri": [
-        "out-of-band: install/auto-continue.sh (bash) mv's queue/<task>.uri -> launched/<task>-*.txt on dispatch (and back, on retry) — deferred to 1b-2 (launcher slice)",
+        "python-uncovered: prune.py terminal-task cleanup bare `.unlink(missing_ok=True)` "
+        "(SIDECAR_EXTS includes 'uri') — never routed through ledger_unlink; 1b-2 scope "
+        "excluded prune.py, left to a later slice",
     ],
     # 1b closed watchdog.py's mode-5 write_with_fsync gap (now threads `ledger=`) and
     # retro_gate.py's bare open(...'a') gap (now routes through ledger_append_text()). The
@@ -750,10 +761,11 @@ def verify(home: Path, project: str, task: str) -> dict:
                         spool_entries_for_task += 1
     overflow = overflow_marker_path(home, project).exists()
 
-    # Visibility only (P2-7: `handoff ledger append` is a deliberate manual operator
-    # action, gated the same as the automatic double-write, but forced to
-    # ``source: "cli-manual"`` — see the CLI handler). Counted here so a reviewer can SEE
-    # that a task's ledger state includes hand-forged events; it does NOT change the
+    # Visibility only (P2-7: `handoff ledger append` is a deliberate operator action,
+    # gated the same as the automatic double-write; its ``--source`` is a closed
+    # whitelist defaulting to "cli-manual" — the 1b-2 launcher's machine writes pass
+    # "bash-launcher" and are deliberately NOT counted here). Counted so a reviewer can
+    # SEE that a task's ledger state includes hand-forged events; it does NOT change the
     # OK/DEGRADED/UNVERIFIABLE determination below (those still fold every event, manual
     # or not, the same way — a manual append remains fully auditable on-disk history).
     manual_events = sum(1 for e in ledger_for_task.values() if e.get("source") == "cli-manual")
@@ -1015,6 +1027,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_append.add_argument("--op", required=True, choices=[OP_CREATE, OP_UPDATE, OP_DELETE, OP_QUARANTINE])
     p_append.add_argument("--relpath", required=True, help="sidecar path relative to $HANDOFF_HOME")
     p_append.add_argument("--content-hash", default=None, dest="content_hash")
+    # 1b-2 (launcher slice): the bash launcher (install/auto-continue.sh) emits its
+    # events through THIS subcommand — bash has no facade import path, and the launchd
+    # environment has no handoff console-script on PATH, so the launcher calls this CLI
+    # by absolute path. ``choices=`` is a CLOSED whitelist, not a free string: "python"
+    # stays reserved for the real facade chokepoints (the anti-forgery invariant), and
+    # argparse rejects anything outside the enum. Defaults reproduce the pre-1b-2
+    # behavior exactly (no flag ⇒ cli-manual/cli-manual, no delete_reason).
+    p_append.add_argument("--source", choices=["cli-manual", "bash-launcher"], default="cli-manual")
+    p_append.add_argument("--writer", choices=["cli-manual", "auto-continue.sh"], default="cli-manual")
+    p_append.add_argument(
+        "--delete-reason",
+        default=None,
+        dest="delete_reason",
+        help="tombstone semantics for op=delete (e.g. the launcher's mv-to-launched claim)",
+    )
 
     p_probe = sub.add_parser("probe", help="readiness probe: pre-create + writability-check ledger-state/")
     p_probe.add_argument("--project", required=True)
@@ -1047,9 +1074,11 @@ def main(argv: list[str] | None = None) -> int:
         # Explicit operator action, but gated by the SAME switch as the automatic facade
         # double-write (design P2-7 fix): without this, any session on the box could
         # forge an arbitrary event for a project that never opted into the shadow ledger
-        # and flip `verify`'s three-state report. Forced `source="cli-manual"` (never
-        # "python", which is reserved for the real facade chokepoints) so `verify` can
-        # surface a manual-event count for reviewer visibility (see `manual_events`).
+        # and flip `verify`'s three-state report. source/writer come from a CLOSED
+        # argparse whitelist (default "cli-manual"; the 1b-2 launcher passes
+        # "bash-launcher"/"auto-continue.sh") — never "python", which stays reserved for
+        # the real facade chokepoints, so `verify` can still surface a manual-event
+        # count for reviewer visibility (see `manual_events`).
         cfg = _config.load(home)
         if not cfg.ledger_enabled_for(args.project):
             print(
@@ -1064,10 +1093,16 @@ def main(argv: list[str] | None = None) -> int:
             project=args.project,
             task=args.task,
             kind=args.kind,
-            writer="cli-manual",
-            source="cli-manual",
+            writer=args.writer,
+            source=args.source,
         )
-        record(ref, home / args.relpath, op=args.op, content_hash=args.content_hash)
+        record(
+            ref,
+            home / args.relpath,
+            op=args.op,
+            content_hash=args.content_hash,
+            delete_reason=args.delete_reason,
+        )
         print(f"appended {args.op} {args.kind} {args.relpath}")
         return 0
 

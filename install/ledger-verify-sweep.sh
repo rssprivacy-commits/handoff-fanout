@@ -1,4 +1,7 @@
-#!/bin/zsh
+#!/bin/bash
+# (1b-2 部署前隐患修 #1: shebang zsh→bash — zsh 每次执行都 source ~/.zshenv，其中无条件
+#  `export HANDOFF_HOME` 会覆盖调用方传入的自定义 HANDOFF_HOME → 测试隔离/自定义 home 调用
+#  被破坏；bash 非交互非登录 shell 不读任何 rc 文件，无此行为。)
 # ledger-verify-sweep.sh — HF-v2 Phase 1b hourly `handoff ledger verify --all` advisory
 # sweep (design audits/hf-v2-evolution-design.md v3.3 §3.1: "1b 把 handoff ledger verify
 # --all 挂进 hourly wrapper" + "DEGRADED 连续 ≥3 次 → osascript 通知 owner").
@@ -34,6 +37,10 @@ CONFIG="$HH/config.json"
 HANDOFF_BIN="${HANDOFF_BIN:-handoff}"
 TMO="${LEDGER_SWEEP_TIMEOUT:-60}"
 DEGRADED_THRESHOLD="${LEDGER_SWEEP_DEGRADED_THRESHOLD:-3}"
+# 1b-2 部署前隐患修 #2: osascript 环境探针 — Linux/无 GUI 环境（CI、ssh-only box）没有
+# osascript，通知必须降级为 stdout 告警而非静默吞掉（advisory sweep 的唯一出口不能无声消失）。
+# env-overridable（镜像 HANDOFF_BIN 惯例）: 测试用一个不存在的名字驱动降级分支，不必抠 PATH。
+OSASCRIPT_BIN="${LEDGER_SWEEP_OSASCRIPT:-osascript}"
 
 command -v "$HANDOFF_BIN" >/dev/null 2>&1 || {
   echo "[ledger-sweep] '$HANDOFF_BIN' CLI not on PATH — skip (fail-safe no-op)"
@@ -96,7 +103,13 @@ _bump_and_maybe_notify() {
   fi
   echo "$n" > "$cpath"
   if [ "$n" -eq "$DEGRADED_THRESHOLD" ]; then
-    osascript -e "display notification \"$proj: handoff ledger verify --all DEGRADED ${n} 次连续\" with title \"HF-v2 ledger sweep\" subtitle \"$proj\" sound name \"Basso\"" >/dev/null 2>&1
+    # 1b-2 隐患修 #2: 无 osascript（Linux/无 GUI）→ stdout 告警，不静默（advisory sweep 的
+    # 通知出口不能无声消失）；有 → 原通知路径不变。
+    if command -v "$OSASCRIPT_BIN" >/dev/null 2>&1; then
+      "$OSASCRIPT_BIN" -e "display notification \"$proj: handoff ledger verify --all DEGRADED ${n} 次连续\" with title \"HF-v2 ledger sweep\" subtitle \"$proj\" sound name \"Basso\"" >/dev/null 2>&1
+    else
+      echo "[ledger-sweep] notify: $proj DEGRADED x$n (no $OSASCRIPT_BIN — stdout fallback, non-GUI env)"
+    fi
   fi
 }
 

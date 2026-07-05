@@ -31,7 +31,7 @@ task-id 无关——task-id 是 relpath 的变量部分，不是 kind 的一部�
 | kind | relpath 模式 | create/update 写者 | delete 写者 | 1a 判定 |
 |---|---|---|---|---|
 | `queue.md` | `queue/<task>.md` | dump.py（`atomic_replace`，含 batch sub-task / fan-in 复用同 kind）；watchdog.py `_dump_degraded_fan_in`（mode 3，`watchdog.py:331`）`atomic_replace`——**1b 起线程 `ledger=`** | （从不删） | **covered**（1b：watchdog.py 降级 fan-in 路径已接 facade，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
-| `queue.uri` | `queue/<task>.uri` | dump.py, spawn.py（`atomic_replace`）；watchdog.py `_dump_degraded_fan_in`（`watchdog.py:337-340`）**1b 起线程 `ledger=`** | dump.py, spawn.py（`ledger_unlink`） | **UNVERIFIABLE**（实施期修正：launcher `install/auto-continue.sh` `mv "$URI_FILE" "$LAUNCHED_FILE"` 消费该文件、且失败/重试路径 `mv "$LAUNCHED_FILE" "$URI_FILE"` 会写回——python facade 覆盖 create/update/delete 三侧，但 launcher 的 mv 既读又写同一 relpath，是第四个不受 python facade 管辖的写者，故整个 kind 恒 UNVERIFIABLE，混合所有权同 `queue.heartbeat`；watchdog.py 的降级 fan-in 写者 1b 起已接 facade，本 kind 仍 UNVERIFIABLE **只因** launcher `mv` 消费/写回同一 relpath 这一个 out-of-band 写者） |
+| `queue.uri` | `queue/<task>.uri` | dump.py, spawn.py（`atomic_replace`）；watchdog.py `_dump_degraded_fan_in`（`watchdog.py:337-340`）**1b 起线程 `ledger=`**；launcher mv-back 写回（3 处 restore 路径，**1b-2 起经绝对路径 CLI 接入**，见 §1.1c） | dump.py, spawn.py（`ledger_unlink`）；launcher `mv "$URI_FILE" "$LAUNCHED_FILE"` dispatch 消费（**1b-2 起经绝对路径 CLI 接入**）；**prune.py terminal-task 清扫裸 `f.unlink(missing_ok=True)`（`SIDECAR_EXTS` 含 `"uri"`，未接 facade）** | **UNVERIFIABLE**（1b-2 收敛：launcher mv 双侧四处全部接入后，仅剩 **prune.py 这一个 uncovered delete 写者**——prune.py 不在 1b-2 可动文件清单（brief §4 红线），如实保持 UNVERIFIABLE 禁凑 covered，移交后续切片接 `ledger_unlink` 后方可 promote） |
 | `queue.singlepane` | `queue/<task>.singlepane` | dump.py（`write_text`→`ledger_write_text`）, spawn.py（`atomic_replace`） | dump.py, spawn.py（`ledger_unlink`）；gc_singlepane.py `_quarantine()`（`gc_singlepane.py:220`）`shutil.move` 进 `_gc_quarantine/`（`op=quarantine`）——**1b 起经 `ledger_quarantine()`** | **covered**（1b：GC 隔离的 delete-族写者已接 `ledger_quarantine()`，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
 | `queue.done` | `queue/<task>.done` | dump.py（`touch`→`ledger_touch`）；**codex_audit.py succession relay（`codex_audit.py:2575-2587`）1b 起经 `ledger_write_text`**；**out-of-band**（`templates.py:338` 教 STOP 控制块 `touch {handoff_home}/{project}/queue/{task}.done`；`retro_gate.py:480` 教 blocked-retro 放弃路径 `touch {queue_dir}/{task}.done`） | （从不删；终态） | **UNVERIFIABLE**（fix3 P1-α → 1b-1 收敛：codex_audit.py 的 python 直写已在 1b 接 facade，仅剩**两个** out-of-band 指令文本写者——`templates.py:338` STOP 控制块 + `retro_gate.py:480` blocked-retro 放弃路径，均教 AI session 裸 `touch`——使本 kind 恒 UNVERIFIABLE） |
 | `queue.BLOCKED.md` | `queue/<task>.BLOCKED.md` | dump.py（2 处 `write_text`→`ledger_write_text`：`write_active_dump` blocked 分支 + `_write_worktree_block`）；**out-of-band**（`templates.py:165`/`:176`/`:482` 教 AI session `echo`/heredoc 手写）；**watchdog.py `_mark_orphan`（mode 5，`watchdog.py:870`）1b 起线程 `ledger=`** | dump.py（2 处 `ledger_unlink`：active-supersede + `_write_worktree_block`） | **UNVERIFIABLE**（fix2 P1-B → 1b-1 收敛：watchdog.py mode-5 与 retro_gate.py `_write_blocked_md` 的 python 写者 1b 均已接 facade，仅剩**一个** out-of-band 写者——`templates.py:165`/`:176`/`:482` 教 AI session `echo`/heredoc 手写——使本 kind 恒 UNVERIFIABLE） |
@@ -40,9 +40,9 @@ task-id 无关——task-id 是 relpath 的变量部分，不是 kind 的一部�
 | `ack.queued` | `ack/<task>.queued` | dump.py（`write_text`→`ledger_write_text`） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **covered** |
 | `ack.singlepane_busy` | `ack/<task>.singlepane_busy.txt` | dump.py（`write_text`→`ledger_write_text`） | （从不删） | **covered** |
 | `ack.old_ready` | `ack/<task>.old_ready` | dump.py（`write_with_fsync`，经 `atomic.py` chokepoint） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **covered** |
-| `ack.spawned` | `ack/<task>.spawned` | **out-of-band**（`install/auto-continue.sh` bash 直写，1b） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **UNVERIFIABLE** |
-| `ack.submitted` | `ack/<task>.submitted` | **out-of-band**（同上，bash，1b） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **UNVERIFIABLE** |
-| `launched` | `launched/<task>-*.txt` | **out-of-band**（bash 直写，1b） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`，一次调用可覆盖多个 launched 文件） | **UNVERIFIABLE** |
+| `ack.spawned` | `ack/<task>.spawned` | `install/auto-continue.sh` `write_ack` chokepoint（唯一写者，1 个 spawned 调用点——**1b-2 起经绝对路径 CLI 接入**，`--source bash-launcher`，见 §1.1c） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **covered**（1b-2：launcher 这一唯一 uncovered 写者接入后全写者 covered，promoted from UNVERIFIABLE） |
+| `ack.submitted` | `ack/<task>.submitted` | `install/auto-continue.sh` `write_ack` chokepoint（唯一写者，7 个 submitted 调用点全走同一函数——**1b-2 起经绝对路径 CLI 接入**，见 §1.1c） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **covered**（1b-2：同上，promoted from UNVERIFIABLE） |
+| `launched` | `launched/<task>-*.txt` | `install/auto-continue.sh` dispatch `mv "$URI_FILE" "$LAUNCHED_FILE"`（唯一 create 写者——**1b-2 起经绝对路径 CLI 接入**，见 §1.1c） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`，一次调用可覆盖多个 launched 文件）；launcher mv-back 3 处 restore（**1b-2 起经 CLI 接入**） | **covered**（1b-2：launcher create + mv-back delete 全部接入，promoted from UNVERIFIABLE） |
 | `batch.manifest` | `batches/<batch>/manifest.json` | dump.py（`write_with_fsync`） | （从不删） | **covered** |
 | `batch.fanin_blocked` | `batches/<batch>/_fanin_blocked` | dump.py（`write_text`→`ledger_write_text`，经 `trigger_fan_in_if_ready`——watchdog.py 调用它时也**正确**线程 `cfg`，故这条路径仍 covered，见下方 watchdog.py 小节） | dump.py（`ledger_unlink`） | **covered** |
 | `batch.sub.done` | `batches/<batch>/<sub>.done` | dump.py（`write_with_fsync`） | （从不删） | **covered** |
@@ -65,6 +65,16 @@ in-scope facade 覆盖，但 create 侧的可能写者里有一个 out-of-band/1
 操作者/AI session 的恢复文案自己教 `touch {batch_dir}/{sub_id}.blocked`，是 create 侧的第二个
 （out-of-band）可能写者——按 AC-1 规则，只要一个 kind 存在**任一** uncovered 可能写者，整个 kind
 恒 `UNVERIFIABLE`（不猜 provenance；不因为「python 侧三态都能看见」就升级为 OK/DEGRADED）。
+
+**1b-2 收敛（launcher 切片）**：上表七个混合所有权 kind 里，`ack.spawned` / `ack.submitted` /
+`launched` 的 launcher 写者已经绝对路径 CLI 接入（见 §1.1c），三 kind promoted 为 **covered**；
+`queue.uri` 的 launcher mv 双侧（dispatch 消费 + 3 处 restore 写回）也全部接入，但本次机器化重扫
+发现 **prune.py 的 terminal-task 清扫用裸 `f.unlink(missing_ok=True)` 删 `queue/<task>.uri`**
+（`SIDECAR_EXTS = ("heartbeat", "529-suspected", "uri")`）——fix3 §3 当年把 prune.py 归入「零命中」
+是因为当时 `queue.uri`/`queue.heartbeat` 本就 UNVERIFIABLE、命中不改判定；一旦 launcher 侧关闭、
+这个 python-uncovered delete 写者就成了决定性的一个，按 AC-1 本 kind 恒 UNVERIFIABLE（prune.py
+不在 1b-2 可动清单，禁凑 covered，移交后续切片）。`queue.heartbeat` / `batch.sub.heartbeat` /
+`batch.sub.blocked`（out-of-band 指令文本教写）不受本切片影响，判定不变。
 
 **「python-uncovered kind」（fix2 P1-A/B/C + fix3 P1-α 新增分类）= `queue.md` / `queue.BLOCKED.md` /
 `ack.worktree` / `queue.singlepane` / `batch.corrupted` / `batch.fanin_env` /
@@ -169,6 +179,72 @@ supervisor inbox 的 `{kind}-{node}-{run_id}-{attempt}-{digest}.json` 等）—�
 `ack.worktree`/`queue.singlepane`/`batch.corrupted`/`batch.fanin_env`/`batch.fanin_triggered` 六个
 kind 的 python 写者接入 facade，promoted from UNVERIFIABLE，使真 covered 集合达 13 个（见 §1.1 +
 ledger.py `COVERED_KINDS`）。**
+
+### 1.1c launcher 写点表（1b-2 普查 + 接入处置 · bash 侧五步法）
+
+**方法**：对 `install/auto-continue.sh` 全文机器化枚举 bash 写 idiom 全集
+（`>` / `>>` / `mv` / `touch` / `tee` / `: >`，§1.2 步骤 1 bash 侧），逐点归类到已注册 22 kind
+或「非 kind」。`tee` 与 `touch` 在本脚本**零命中**（`touch` 仅出现在注释/教程文案里，且教的是
+`queue/<task>.heartbeat`——那是 spawn prompt 里 AI session 的写点，census 已记在 `queue.heartbeat`
+的 out-of-band 行）。行号为**实现完成后**的现状（1b-1 先例：kind/语义不随行号漂移）。
+
+**接入形态（每处硬性双保险）**：写操作**成功之后**（committed-event）经
+`ledger_append()`（`auto-continue.sh:280`，收口 helper）调
+`handoff ledger append`——绝对路径 `HANDOFF_LEDGER_BIN`（默认
+`/opt/homebrew/Caskroom/miniforge/base/bin/handoff`；launchd PATH 无 console-script）+
+`--source bash-launcher --writer auto-continue.sh`（CLI 侧 argparse **封闭白名单**：`ledger.py`
+append 子命令 `--source` choices 仅 `cli-manual|bash-launcher`、`--writer` 仅
+`cli-manual|auto-continue.sh`，default 均 cli-manual 零行为变化——`source:"python"` 仍只属真
+facade，防伪不变量不破）+
+timeout 双路径（外部 `timeout` 二进制或脚本自带 `run_with_timeout`，上限
+`HANDOFF_LEDGER_TIMEOUT`=10s）+ `|| true`（fail-open 铁律：binary 缺失/挂死/refuse 时 launcher
+行为零变化——`ledger_shadow_projects` 门禁在 CLI 内，不在列 → refuse exit 1 被吞 = 免费开关）。
+`HANDOFF_HOME` 由 helper 经 `/usr/bin/env` 显式注入（= `$HANDOFF_ROOT`），事件必然落在 sidecar
+所在的同一 home。delete tombstone 的 content_hash 在 mv **前**取（§3.1 tombstone 规则）；mv 保字节，
+故 dispatch 对的 create 事件复用同一 hash。
+
+| 行号 | idiom | 目标 | kind 归类 | 处置 |
+|---|---|---|---|---|
+| `:124` | `>> "$LOG"`（log()，另有 :1679/:1859/:2018 等 `>>"$LOG"` 重定向族） | `auto-continue.log` | 非 kind（日志） | 不接 |
+| `:185` | `: >` | `.auto-continue.drift-notified.<sha>`（HANDOFF_ROOT 级哨兵） | 非 kind | 不接 |
+| `:308` | `printf … > "$ack_file"`（**write_ack chokepoint**——全脚本 ack 族唯一写函数，24 个调用点：1×spawned + 7×submitted + 16×failed） | `ack/<task>.spawned` / `.submitted` / `.failed` | `ack.spawned` / `ack.submitted` = kind；`.failed` = 非 kind（census 先例不扩表） | **1b-2 接入**（:311-317 case 块，op 按写前存在性 create/update；failed 不发事件） |
+| `:1398` / `:1424` | `: >` | `.accessibility-warned` / `.lockprobe-unreliable-warned` | 非 kind | 不接 |
+| `:1572` | `printf … >` | `queue/<task>.deferred`（defer marker） | 非 kind（22-kind 表无此条目；同 `.stale-spawn` 不扩表先例） | 不接 |
+| `:1580` / `:2373` | `: >` | `<project>/.deferred-notified` | 非 kind | 不接 |
+| `:1629` | `printf … >` | `<project>/.unlock-cooldown` | 非 kind | 不接 |
+| `:1646` | `echo "$$" >` | `.unlock.lock/pid`（全局 unlock 互斥锁内 pid 文件） | 非 kind（liveness/锁，design §1.1 状态二分排除；注意这是 `.unlock.lock` **不是** `.spawn.lock`——后者空 dir 不变量不受影响） | 不接 |
+| `:1674` / `:1682` | `: >` | `.relock-failed` | 非 kind | 不接 |
+| `:2053` | `mv "$URI_FILE" "$LAUNCHED_FILE"`（dispatch 原子认领） | `queue/<task>.uri` → `launched/<task>-<ts>.txt` | `queue.uri` delete + `launched` create | **1b-2 接入**（:2061-2064，pre-hash :2052；mv 失败=race lost 不发事件） |
+| `:2379` | `printf … >` | `queue/<task>.focus_contended` | 非 kind | 不接 |
+| `:2385` | `mv "$LAUNCHED_FILE" "$URI_FILE"`（focus-contended restore） | 反向 | `launched` delete + `queue.uri` create | **1b-2 接入**（:2386-2389，仅 mv 成功后发） |
+| `:2587` | 同上（re-locked-before-submit restore） | 反向 | 同上 | **1b-2 接入**（:2588-2591） |
+| `:2794` | 同上（open-URI-failed restore）——**中枢粗查只列了两处 restore（原 :2304/:2498），本处第 4 个 mv 写点为 1b-2 机器化枚举新发现** | 反向 | 同上 | **1b-2 接入**（:2795-2798） |
+| `:2999` / `:3002` | `>> "$audit"` | `ack/<task>.retro.retry_audit.jsonl` / `.audit.retry_audit.jsonl` | 非 kind（uncensused ack.* 家族，`verify()` fail-safe 兜底，§1.1b 已知残差） | 不接 |
+| `:3016` / `:3019` | `>`（noclobber 原子首写） | `ack/<task>.retro_overdue.txt` / `.audit_overdue.txt` | 非 kind（同上） | 不接 |
+| `:3194` / `:3208` / `:3225` / `:3232` / `:3278` | `printf … >` | `ack/<task>.autoclose_failed.txt` | 非 kind（同上） | 不接 |
+| `:3273` | `printf … >` | `ack/<task>.autoclose_done` | 非 kind（同上） | 不接 |
+
+**普查自证（bash 侧宽窄双跑）**：宽模式 =
+`grep -nE '(^|[^>&2])>{1,2} *"?\$|mv |touch |tee |: *>' install/auto-continue.sh`（滤注释与
+`2>>`/`2>/dev/null`/`>&2` 纯 stderr 重定向）；窄模式 = 上表。diff 为空——宽模式全部命中都已逐行
+归入上表（日志重定向族 `>>"$LOG"` 与 heredoc/`$(...)` 内的非文件写不单列）。**delete 侧核对**：
+launcher 的 `rm -f` 全部落在非 kind 文件（`.deferred` :2055、`.focus_contended` :1905/:2360/:2482、
+overdue/override marker :2994/:3005 等），无一命中 kind relpath——kind 文件的 delete 只发生在
+mv（上表已接）与 python 侧 facade。
+
+**接入后每 kind 写者闭合性核对（promote 依据）**：`.spawned`/`.submitted` 无任何 python/node/
+指令文本写者（`grep -rn '\.spawned\|\.submitted' src/ extension/src/ templates.py` 只命中读方与
+文案里的「查」指引）；`launched/` 的 create 只有 :2053 的 mv、delete 只有 dump.py facade + 3 处
+mv-back；`install/dump-handoff.py` 是 70 行纯 exec 壳（零写 primitive）；prune.py 的
+`ACK_SIDECAR_EXTS = ("worker_reported",)` 刻意排除 `.spawned`/`.submitted`（其 docstring 明示
+「watchdog/autoclose 机制读的 ack 一律不删」）→ 三 kind 全写者闭合，promote 成立。`queue.uri`
+因 prune.py `SIDECAR_EXTS` 含 `"uri"` 的裸 unlink 不闭合，见 §1.1 表。
+
+**fail-open 边界的诚实说明**：bash 侧 append 失败（CLI 缺失/timeout/refuse）**不落 spool**（python
+侧 `_spool_record` 是进程内 fallback，bash 进程无此通道）——漏发事件表现为 verify 的
+extra/missing 分歧 → 该 kind 判 `DEGRADED`，绝不假 OK（AC-1 语义内诚实降级）。同理，**1b-2 部署前
+就存在的 ack/launched 存量文件没有对应事件**，verify 会对这些老任务报 extra→DEGRADED——这是
+promote 的预期迁移噪音（老 breadcrumb 被 dump 清扫/prune 后自然消退），不是回归。
 
 ### 1.2 显式排除（不进 1a 账本，理由记录 — 不是遗漏，是 scope 决策）
 
@@ -369,23 +445,35 @@ gc_singlepane.py `_quarantine` 的 `ledger_quarantine()`），使 `queue.md`/`ac
 `queue.singlepane`/`batch.corrupted`/`batch.fanin_env`/`batch.fanin_triggered` 六个 kind 的**唯一**
 uncovered 写者关闭，**promoted from UNVERIFIABLE 为 covered**（见 §1.1 + ledger.py `COVERED_KINDS`）。
 
+**1b-2 再放宽（launcher bash 写点接入，见 §1.1c）**：`ack.spawned` / `ack.submitted` / `launched`
+三个 kind 的唯一 uncovered 写者就是 launcher 的 bash 直写（write_ack chokepoint + dispatch mv），
+1b-2 把它们全部经绝对路径 CLI 接入（committed-event、fail-open 双保险），**promoted from
+UNVERIFIABLE 为 covered**。`queue.uri` 的 launcher mv 双侧也已接入，但 prune.py 的裸 unlink
+（本次重扫新确认的 python-uncovered delete 写者）使它如实保持 UNVERIFIABLE（禁凑 covered）。
+
 **诚实覆盖率数字**：普查表登记的 22 个 kind 里，fix2+fix3 后有 **7 个**
 （`ack.queued`/`ack.singlepane_busy`/`ack.old_ready`/`batch.manifest`/`batch.fanin_blocked`/
-`batch.sub.done`/`batch.sub.env`）经逐 kind 重扫站得住脚；**1b-1 又 promote 上述 6 个，COVERED
-kind 总数现为 13 个**，是**唯一** `handoff ledger verify` 有机会报 `OK` 的 kind 集合（普通单 task
-生命周期通常只会真正触达其中 2-3 个 breadcrumb sidecar，其余只在 busy/retro/batch 等特定场景才会
-出现）——design v3.3 外脑测算「≈7/21」是 1b 前的量级，1b 后精确值为 13/22。
+`batch.sub.done`/`batch.sub.env`）经逐 kind 重扫站得住脚；**1b-1 promote 6 个（计 13），1b-2 又
+promote 3 个（`ack.spawned`/`ack.submitted`/`launched`），COVERED kind 总数现为 16 个**，是
+**唯一** `handoff ledger verify` 有机会报 `OK` 的 kind 集合（普通单 task 生命周期通常只会真正触达
+其中少数几个 breadcrumb sidecar，其余只在 busy/retro/batch 等特定场景才会出现）——design v3.3
+外脑测算「≈7/21」是 1b 前的量级，1b-1 后 13/22，**1b-2 后精确值为 16/22**（剩余 6 个
+UNVERIFIABLE：`queue.heartbeat`/`batch.sub.heartbeat`/`queue.done`/`queue.BLOCKED.md`/
+`batch.sub.blocked`/`queue.uri`）。
 
 一次真实 dump/spawn（`handoff dump` / `handoff spawn`）产生的 task，`handoff ledger verify` 的
-诚实结果（**1b-1 后**）= **`ack.queued` / `ack.singlepane_busy`（仅 busy 场景）/
+诚实结果（**1b-2 后**）= **`ack.queued` / `ack.singlepane_busy`（仅 busy 场景）/
 `ack.old_ready`（仅 retro 场景）/ `queue.md` / `queue.singlepane` / `ack.worktree`（worktree 模式）
-判 `OK`/`DEGRADED`**（后三者的 python 写者已在 1b-1 接入 facade，见上「1b-1 放宽」段 + §1.1）；
+/ `ack.spawned` / `ack.submitted` / `launched`（后三者 1b-2 起由 launcher CLI 接入，见 §1.1c；
+注意 1b-2 部署**前**已存在的存量 ack/launched 文件无事件，对老任务会报 extra→`DEGRADED`——预期
+迁移噪音，非回归）判 `OK`/`DEGRADED`**；
 **`queue.BLOCKED.md`（涉 BLOCKED 场景时）/ `queue.uri` / `queue.heartbeat` / `queue.done`
-（fix3 新增）/ `ack.spawned` / `ack.submitted` / `launched` 判 `UNVERIFIABLE`**
-（`queue.uri` 因 launcher `mv` 消费/写回同一 relpath 而混合所有权；`queue.BLOCKED.md` 因 templates.py
-的 out-of-band 教写、`queue.done` 因 templates.py/retro_gate.py 两处指令文本教写——这两个 kind 的
-python 写者 1b-1 也已接 facade，但 out-of-band 写者仍在，按 AC-1 恒 `UNVERIFIABLE`，见 §1.1b；
-`queue.heartbeat`/`ack.spawned`/`ack.submitted`/`launched` 是 launcher/AI-session 写的部分）。
+（fix3 新增）判 `UNVERIFIABLE`**
+（`queue.uri` 因 prune.py 裸 unlink（1b-2 重扫确认，launcher mv 已接入后剩的那一个 uncovered
+delete 写者）；`queue.BLOCKED.md` 因 templates.py 的 out-of-band 教写、`queue.done` 因
+templates.py/retro_gate.py 两处指令文本教写——这两个 kind 的 python 写者 1b-1 已接 facade，但
+out-of-band 写者仍在，按 AC-1 恒 `UNVERIFIABLE`，见 §1.1b；`queue.heartbeat` 是 AI-session
+`touch` 的部分）。
 batch 相关 task（fan-in）会额外看到 `batch.corrupted`/`batch.fanin_env`/`batch.fanin_triggered`
 判 `OK`/`DEGRADED`（1b-1 已接 facade），仅 `batch.sub.blocked`（fix3 新增，仅 529-suspected 恢复
 场景，根因是 watchdog.py 自己打印的恢复文案）/ `batch.sub.heartbeat`（AI-session `touch`）仍判
