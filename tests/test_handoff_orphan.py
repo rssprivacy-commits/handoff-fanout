@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from handoff_fanout import dump, watchdog
+from handoff_fanout import dump, ledger, watchdog
 
 DEFAULT_PROJECT = "test-project"
 
@@ -173,6 +173,39 @@ def test_cleanup_orphan_apply_deletes_all(isolated_handoff_home):
     record = json.loads(recovery_files[0].read_text())
     assert len(record) == 1
     assert record[0]["task"] == "g2"
+
+
+def test_cleanup_orphan_apply_spares_prefix_sibling_launched(isolated_handoff_home):
+    """1b-3 P1-1: an orphan whose task id is a PREFIX of a live sibling's (`sw-a` vs
+    `sw-a-fix1`) must not claim the sibling's launched file — the pre-fix bare glob
+    `sw-a-*.txt` physically deleted the LIVE task's file AND minted the delete
+    tombstone under the wrong task (double corruption)."""
+    p = _setup_project(isolated_handoff_home)
+    # Shadow ledger ON for this project, so a mis-attributed tombstone would land.
+    (isolated_handoff_home / "config.json").write_text(
+        json.dumps({"ledger_shadow_projects": [DEFAULT_PROJECT]}), encoding="utf-8"
+    )
+    (p["ack"] / "sw-a.spawned").write_text("(test)")
+    own = p["launched"] / "sw-a-1700000000000000000.txt"
+    own.write_text("uri-own")
+    sibling = p["launched"] / "sw-a-fix1-1700000000000000001.txt"
+    sibling.write_text("uri-sibling")
+    (p["queue"] / "sw-a-fix1.md").write_text("# alive")  # the sibling is NOT an orphan
+
+    args = SimpleNamespace(project=None, apply=True, kill_spawned=False)
+    dump.handle_cleanup_orphan(args)
+
+    assert not own.exists()  # the orphan's own launched residue is cleaned
+    assert sibling.exists()  # the live sibling's launched file must survive
+    deletes = [
+        e
+        for e in ledger.tail(isolated_handoff_home, DEFAULT_PROJECT, 100)
+        if e.get("op") == ledger.OP_DELETE and e.get("kind") == "launched"
+    ]
+    assert [e["sidecar_relpath"] for e in deletes] == [
+        f"{DEFAULT_PROJECT}/launched/{own.name}"
+    ]
+    assert all(e["task"] == "sw-a" for e in deletes)
 
 
 def test_cleanup_orphan_apply_removes_old_ready_and_heartbeat(isolated_handoff_home):
