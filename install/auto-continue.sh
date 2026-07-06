@@ -284,6 +284,22 @@ _ledger_hash16() {
 # P2-3 below) when present, else the script's own run_with_timeout bg+poll+kill wrapper
 # (defined further down; bash resolves function calls at CALL time, and the first
 # ledgered write happens deep inside the main loop).
+# 1b-2 fix2 P2-3 (generalized 1b-3 P2-2 — shared by ledger_append + maybe_place_window):
+# `-k` is a GNU/BSD-ism — an operator-supplied override binary (busybox-style timeout)
+# may not know it, and would then fail EVERY bounded call: `|| true` keeps the launcher
+# alive, but the wrapped channel dies silently (observability death, no alarm). Probe
+# the binary ONCE per process (cheap `-k 1 1 true` trial run — more robust than parsing
+# --help text); unsupported ⇒ callers fall back to a flagless bounded call (TERM-only,
+# the pre-`-k` contract). Variable names keep the original ledger_append probe state
+# (same cache, now two consumers).
+_tk_probe() {
+    if [ -z "${_LEDGER_TK_PROBED:-}" ]; then
+        _LEDGER_TK_PROBED=1
+        _LEDGER_TK_OK=""
+        "$HANDOFF_TIMEOUT_CMD" -k 1 1 true >/dev/null 2>&1 && _LEDGER_TK_OK=1
+    fi
+}
+
 ledger_append() {
     local project="$1" task="$2" kind="$3" op="$4" relpath="$5" chash="${6:-}" reason="${7:-}"
     [ -x "$HANDOFF_LEDGER_BIN" ] || return 0
@@ -293,17 +309,7 @@ ledger_append() {
     [ -n "$chash" ] && set -- "$@" --content-hash "$chash"
     [ -n "$reason" ] && set -- "$@" --delete-reason "$reason"
     if [ -n "${HANDOFF_TIMEOUT_CMD:-}" ]; then
-        # 1b-2 fix2 P2-3: `-k` is a GNU/BSD-ism — an operator-supplied override binary
-        # (busybox-style timeout) may not know it, and would then fail EVERY append:
-        # `|| true` keeps the launcher alive, but the ledger channel dies silently
-        # (observability death, no alarm). Probe the binary ONCE per process (cheap
-        # `-k 1 1 true` trial run — more robust than parsing --help text); unsupported
-        # ⇒ fall back to a flagless bounded call (TERM-only, the pre-`-k` contract).
-        if [ -z "${_LEDGER_TK_PROBED:-}" ]; then
-            _LEDGER_TK_PROBED=1
-            _LEDGER_TK_OK=""
-            "$HANDOFF_TIMEOUT_CMD" -k 1 1 true >/dev/null 2>&1 && _LEDGER_TK_OK=1
-        fi
+        _tk_probe
         if [ -n "${_LEDGER_TK_OK:-}" ]; then
             "$HANDOFF_TIMEOUT_CMD" -k 3 "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
         else
@@ -426,10 +432,22 @@ PY
     # HARD-bounded on BOTH paths + non-fatal (|| true): the spawn outcome is already ack'd, so a
     # placement hang/error is swallowed and never propagates. Tool output → the launcher log.
     if [ -n "${HANDOFF_TIMEOUT_CMD:-}" ]; then
-        "$HANDOFF_TIMEOUT_CMD" "$HANDOFF_PLACE_TIMEOUT" \
-            "$HANDOFF_PLACE_PYTHON" "$HANDOFF_PLACE_TOOL" \
-            --project "$project" "$_sel_flag" "$_sel_val" --role "$role" \
-            --wait "$HANDOFF_PLACE_WAIT" --execute >>"$LOG" 2>&1 || true
+        # 1b-3 P2-2: same TERM→KILL escalation as ledger_append (probe-gated `-k 3`) —
+        # a TERM-ignoring placement child could otherwise wedge past the bound; an
+        # override binary without `-k` keeps the pre-1b-3 flagless (TERM-only) call.
+        # Timeout value unchanged either way.
+        _tk_probe
+        if [ -n "${_LEDGER_TK_OK:-}" ]; then
+            "$HANDOFF_TIMEOUT_CMD" -k 3 "$HANDOFF_PLACE_TIMEOUT" \
+                "$HANDOFF_PLACE_PYTHON" "$HANDOFF_PLACE_TOOL" \
+                --project "$project" "$_sel_flag" "$_sel_val" --role "$role" \
+                --wait "$HANDOFF_PLACE_WAIT" --execute >>"$LOG" 2>&1 || true
+        else
+            "$HANDOFF_TIMEOUT_CMD" "$HANDOFF_PLACE_TIMEOUT" \
+                "$HANDOFF_PLACE_PYTHON" "$HANDOFF_PLACE_TOOL" \
+                --project "$project" "$_sel_flag" "$_sel_val" --role "$role" \
+                --wait "$HANDOFF_PLACE_WAIT" --execute >>"$LOG" 2>&1 || true
+        fi
     else
         # No `timeout`/`gtimeout` binary → bound via a python-level subprocess.run(timeout=N) so
         # there is NEVER an unbounded path (a placement hang would otherwise pin this watchdog

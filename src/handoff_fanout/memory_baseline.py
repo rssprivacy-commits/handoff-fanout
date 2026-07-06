@@ -38,6 +38,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from handoff_fanout.ledger import _LAUNCHED_NAME_RE
 from handoff_fanout.succession_authority import _audit_log, authority_dir
 
 SCHEMA_VERSION = 1
@@ -190,7 +191,16 @@ def _fallback_weak_proof(
 ) -> tuple[str, str]:
     """A.4: no baseline → weak mtime proof against the launch timestamp; logs the
     concrete hit files + mtimes (SHOULD#7) to cut observe-period triage cost."""
-    launched = sorted((home / project / "launched").glob(f"{self_task}-*.txt"))
+    # 1b-3 P2-1: ownership by EXACT reverse-parse (ledger._LAUNCHED_NAME_RE), not the
+    # bare prefix glob alone — task ids chain fixes by suffix (`sw-a` / `sw-a-fix1`),
+    # so `sw-a-*.txt` also matches the sibling's files and their mtimes would pollute
+    # the max() launch timestamp this weak proof anchors on.
+    launched = sorted(
+        p
+        for p in (home / project / "launched").glob(f"{self_task}-*.txt")
+        if (m := _LAUNCHED_NAME_RE.match(p.name)) is not None
+        and m.group("task") == self_task
+    )
     if not launched:
         detail = (
             f"no baseline AND no launched/{self_task}-*.txt — cannot prove or disprove "

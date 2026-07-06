@@ -1,7 +1,9 @@
+import * as cp from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
+import { LedgerEvent, contentHash16, ledgerAppend, resolveLedgerBin } from "./handoffLedger";
 import {
   AutocloseDeps,
   SinglePaneDeps,
@@ -32,6 +34,33 @@ import {
 // non-throttled background window reliably self-closes before its deadline.
 const RECLAIM_POLL_INTERVAL_MS = 7_000;
 
+// The root every sidecar write below lands under — and therefore the HANDOFF_HOME the
+// ledger CLI must be pointed at (handoffLedger.ts injects it; the CLI's own default
+// would be a DIFFERENT root).
+const HANDOFF_ROOT = path.join(os.homedir(), ".claude-handoff");
+
+// HF-v2 1b-3: committed-event glue for THIS module's two sidecar writes (the census
+// "node 写点表"). Builds the real-effect deps (cp.spawn / fs X_OK probe) and delegates
+// the whole fail-open contract to handoffLedger.ts — a ledger failure must never
+// affect the ack/host-pid write it trails (that write already succeeded by the time
+// this runs).
+function emitLedgerEvent(ev: LedgerEvent, log: (msg: string) => void): void {
+  ledgerAppend(ev, {
+    binPath: () =>
+      resolveLedgerBin((p) => {
+        try {
+          fs.accessSync(p, fs.constants.X_OK);
+          return true;
+        } catch {
+          return false;
+        }
+      }),
+    handoffHome: HANDOFF_ROOT,
+    spawn: (cmd, args, opts) => cp.spawn(cmd, args, opts),
+    log,
+  });
+}
+
 // §6c reclaim ack sink (contract C2/C6): the watchdog producer resolves its
 // cross-tick pending state by reading `~/.claude-handoff/<project>/ack/
 // <task>.reclaim_ack.json`. The DECISION logic stays pure (handoffReclaim.ts
@@ -40,13 +69,29 @@ const RECLAIM_POLL_INTERVAL_MS = 7_000;
 // were slug-validated by the pure layer before the intent was ever produced.
 function writeReclaimAck(intent: AckIntent, log: (msg: string) => void): void {
   try {
-    const root = path.join(os.homedir(), ".claude-handoff");
-    const target = path.join(root, intent.relPath);
+    const target = path.join(HANDOFF_ROOT, intent.relPath);
     fs.mkdirSync(path.dirname(target), { recursive: true });
+    // 1b-3: pre-write existence decides the ledger op (create vs 覆写=update) — read
+    // while the pre-overwrite file is still observable (mirror of write_ack's _ack_op).
+    const existed = fs.existsSync(target);
+    const data = JSON.stringify(intent.payload) + "\n";
     const tmp = `${target}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(intent.payload) + "\n");
+    fs.writeFileSync(tmp, data);
     fs.renameSync(tmp, target);
     log(`[handoff-helper] reclaim ack written: ${target} (${intent.payload.result})`);
+    // 1b-3 committed-event (AFTER the rename landed): ack.reclaim_ack is a censused
+    // kind — project is the first relPath segment (slug-validated by the pure layer).
+    emitLedgerEvent(
+      {
+        project: intent.relPath.split("/")[0],
+        task: intent.payload.task,
+        kind: "ack.reclaim_ack",
+        op: existed ? "update" : "create",
+        relpath: intent.relPath,
+        contentHash: contentHash16(data),
+      },
+      log,
+    );
   } catch (err) {
     log(`[handoff-helper] reclaim ack write failed: ${String(err)}`);
   }
@@ -64,13 +109,8 @@ function writeReclaimAck(intent: AckIntent, log: (msg: string) => void): void {
 // (a missing token simply makes the producer fail-closed, never over-eager).
 function writeHostPid(identity: WorktreeWorkerIdentity, log: (msg: string) => void): void {
   try {
-    const target = path.join(
-      os.homedir(),
-      ".claude-handoff",
-      identity.project,
-      "ack",
-      `${identity.task}.host_pid.json`,
-    );
+    const relpath = `${identity.project}/ack/${identity.task}.host_pid.json`;
+    const target = path.join(HANDOFF_ROOT, relpath);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const payload = {
       pid: process.pid,
@@ -79,10 +119,26 @@ function writeHostPid(identity: WorktreeWorkerIdentity, log: (msg: string) => vo
       task: identity.task,
       ts: new Date().toISOString(),
     };
+    // 1b-3: pre-write existence decides the ledger op — a reload's re-activate
+    // legitimately overwrites the previous token (create vs update, mirror write_ack).
+    const existed = fs.existsSync(target);
+    const data = JSON.stringify(payload) + "\n";
     const tmp = `${target}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(payload) + "\n");
+    fs.writeFileSync(tmp, data);
     fs.renameSync(tmp, target);
     log(`[handoff-helper] host pid written: ${target} (pid=${process.pid})`);
+    // 1b-3 committed-event (AFTER the rename landed): ack.host_pid is a censused kind.
+    emitLedgerEvent(
+      {
+        project: identity.project,
+        task: identity.task,
+        kind: "ack.host_pid",
+        op: existed ? "update" : "create",
+        relpath,
+        contentHash: contentHash16(data),
+      },
+      log,
+    );
   } catch (err) {
     log(`[handoff-helper] host pid write failed: ${String(err)}`);
   }

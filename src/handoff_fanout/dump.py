@@ -2076,7 +2076,17 @@ def find_orphans(project_filter: str | None = None) -> list[dict]:
                 continue
             launched_paths = []
             if launched_dir.is_dir():
-                launched_paths = sorted(launched_dir.glob(f"{task_id}-*.txt"))
+                # 1b-3 P1-1: ownership by EXACT reverse-parse (ledger._LAUNCHED_NAME_RE),
+                # never the bare prefix glob alone — task ids chain fixes by suffix
+                # (`sw-a` / `sw-a-fix1`), so `sw-a-*.txt` also catches the LIVE sibling's
+                # files, and --apply below would physically delete them AND mint the
+                # delete tombstone under the wrong task. Mirrors _scan_actual (P1-α).
+                launched_paths = sorted(
+                    p
+                    for p in launched_dir.glob(f"{task_id}-*.txt")
+                    if (m := _ledger._LAUNCHED_NAME_RE.match(p.name)) is not None
+                    and m.group("task") == task_id
+                )
             out.append(
                 {
                     "project": proj_dir.name,
