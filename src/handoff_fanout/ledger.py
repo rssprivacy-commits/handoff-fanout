@@ -125,14 +125,23 @@ UNVERIFIABLE_KINDS: dict[str, list[str]] = {
     # Mixed ownership (design v3.3 §0/§1.2): python (dump.py/spawn.py/watchdog.py — 1b)
     # covers create/update/delete via the facade, and 1b-2 instrumented the launcher's
     # mv BOTH ways (dispatch claim + all 3 restore paths, see census "launcher 写点表").
-    # The kind still cannot be promoted: prune.py's terminal-task cleanup bare-unlinks
-    # queue/<task>.uri (prune.py `f.unlink(missing_ok=True)`, SIDECAR_EXTS includes
-    # "uri") and prune.py is outside the 1b-2 slice's allowed-files scope — one
-    # uncovered delete writer forces the WHOLE kind UNVERIFIABLE (AC-1; 禁凑 covered).
+    # The kind still cannot be promoted — TWO independent uncovered writers (1b-2 fix2
+    # corrected the earlier "only prune.py left, hook it up and promote" claim, which
+    # the target-closed instruction-text scan proved false):
+    #  * prune.py's terminal-task cleanup bare-unlinks queue/<task>.uri (prune.py
+    #    `f.unlink(missing_ok=True)`, SIDECAR_EXTS includes "uri") — python-uncovered
+    #    delete writer, outside the 1b-2 slice's allowed-files scope;
+    #  * watchdog.py:425 mode-6 (529-suspected) recovery manual teaches the operator/AI
+    #    `touch <queue/task.uri>` (the re-spawn path) — an out-of-band CREATE-teach
+    #    instruction-text writer no verb-based scan ever surfaced.
+    # Either alone forces the WHOLE kind UNVERIFIABLE (AC-1; 禁凑 covered).
     "queue.uri": [
         "python-uncovered: prune.py terminal-task cleanup bare `.unlink(missing_ok=True)` "
         "(SIDECAR_EXTS includes 'uri') — never routed through ledger_unlink; 1b-2 scope "
         "excluded prune.py, left to a later slice",
+        "out-of-band: watchdog.py:425 mode-6 (529-suspected) recovery manual teaches the "
+        "operator/AI `touch <queue/task.uri>` (the re-spawn path) — create-side "
+        "instruction-text writer (1b-2 fix2 target-closed scan)",
     ],
     # 1b closed watchdog.py's mode-5 write_with_fsync gap (now threads `ledger=`) and
     # retro_gate.py's bare open(...'a') gap (now routes through ledger_append_text()). The
@@ -145,6 +154,9 @@ UNVERIFIABLE_KINDS: dict[str, list[str]] = {
         "queue/<task>.BLOCKED.md (echo instructions + a heredoc), never through the facade",
         "out-of-band: retro_gate.py:479 blocked-md ruling text teaches the owner/AI "
         "`rm <queue/task.BLOCKED.md>` (the resume path) — delete-side instruction text",
+        "out-of-band: watchdog.py:426 mode-6 (529-suspected) recovery manual teaches the "
+        "operator/AI `touch <queue/task.BLOCKED.md>` (the give-up path) — create-side "
+        "instruction-text writer (1b-2 fix2 target-closed scan)",
     ],
     # 1b-2 fix1 (AC-1 demotions — delete-side instruction-text writers): watchdog.py's
     # live mode-5 `_mark_stale_spawn` writes a cleanup note whose instruction line
@@ -191,6 +203,18 @@ _KIND_FILE: dict[str, tuple[str, str]] = {
 # temp-path normalization rule (census §2): atomic_replace's handshake temp file must
 # never be mistaken for a "real" (extra) file during a filesystem scan.
 _ATOMIC_TMP_RE = re.compile(r"^\.(?P<name>.+)\.tmp\.\d+\.\d+$")
+
+# launched/<task>-<ts>.txt ownership (1b-2 fix2 P1-α): the launcher names launched files
+# `<task>-$(date +%s%N).txt` (auto-continue.sh dispatch claim — the timestamp is pure
+# digits), so ownership is decided by EXACT reverse-parse: strip the trailing
+# `-<digits>.txt` and require equality with the claiming task. NEVER a prefix glob —
+# task ids in this repo chain fixes by suffix (`sw-a` / `sw-a-fix1`), so a `sw-a-*.txt`
+# glob steals `sw-a-fix1`'s files: baseline() would mint a permanently-wrong attribution
+# event (append-only — uncorrectable, and the idempotency skip makes re-runs keep it),
+# and verify() would count the stolen file under the wrong task the same way. A launched
+# entry that does not match the pattern at all belongs to no task (unclaimable — never
+# scanned, never baselined).
+_LAUNCHED_NAME_RE = re.compile(r"^(?P<task>.+)-(?P<ts>\d+)\.txt$")
 
 
 # ─── writer-supplied event context ──────────────────────────────────────────────
@@ -742,8 +766,13 @@ def _scan_actual(home: Path, project: str, task: str) -> dict[str, tuple[str, st
 
     launched_dir = root / "launched"
     if launched_dir.is_dir():
-        for p in launched_dir.glob(f"{task}-*.txt"):
-            _consider("launched", p)
+        # P1-α: exact reverse-parse ownership (see _LAUNCHED_NAME_RE) — a prefix glob
+        # here let `sw-a` claim `sw-a-fix1`'s files (live collision: sw-coord-p40 vs
+        # sw-coord-p40-e2e), poisoning both verify and baseline attribution.
+        for p in launched_dir.iterdir():
+            m = _LAUNCHED_NAME_RE.match(p.name)
+            if m is not None and m.group("task") == task:
+                _consider("launched", p)
 
     return actual
 
@@ -933,14 +962,19 @@ _BATCH_LEVEL_NAMES = frozenset({"manifest.json", "fan-in.env"})
 
 
 def _enumerate_tasks(home: Path, project: str) -> set[str]:
-    """Reverse on-disk sidecar filenames under ``queue/`` + ``ack/`` + ``batches/*/`` into a
-    task-id set: "every task that still has a breadcrumb on disk RIGHT NOW" (design §3.1's
-    "--all"/多任务扫描来源). Deliberately does NOT replay the whole ledger to reconstruct
-    historical task ids — a long-GC'd task's stale ledger entries would resurrect it here
-    and manufacture spurious ``missing`` reports for sidecars that were legitimately
-    cleaned up (docs/ledger-writer-census.md §6 DoD: "不要尝试 replay 整个账本反推所有历史
-    task"). A batch directory's own name is included as a task id too (the ``batch.*``
-    kinds key their events on the batch id, not a sub-task id)."""
+    """Reverse on-disk sidecar filenames under ``queue/`` + ``ack/`` + ``batches/*/`` +
+    ``launched/`` into a task-id set: "every task that still has a breadcrumb on disk
+    RIGHT NOW" (design §3.1's "--all"/多任务扫描来源). Deliberately does NOT replay the
+    whole ledger to reconstruct historical task ids — a long-GC'd task's stale ledger
+    entries would resurrect it here and manufacture spurious ``missing`` reports for
+    sidecars that were legitimately cleaned up (docs/ledger-writer-census.md §6 DoD:
+    "不要尝试 replay 整个账本反推所有历史 task"). A batch directory's own name is
+    included as a task id too (the ``batch.*`` kinds key their events on the batch id,
+    not a sub-task id). The ``launched/`` side (P1-α) uses the same EXACT reverse-parse
+    as ``_scan_actual`` (``_LAUNCHED_NAME_RE`` — never a prefix/suffix heuristic), so an
+    orphan launched file whose task has no other breadcrumb still gets its own task
+    entry (verify --all covers it; baseline can backfill it) instead of being silently
+    claimable by a shorter-named task."""
     root = home / project
     tasks: set[str] = set()
 
@@ -979,6 +1013,15 @@ def _enumerate_tasks(home: Path, project: str) -> set[str]:
                     if p.name.endswith(suffix):
                         tasks.add(p.name[: -len(suffix)])
                         break
+
+    launched_dir = root / "launched"
+    if launched_dir.is_dir():
+        for p in launched_dir.iterdir():
+            if not p.is_file() or _is_transient_tmp(p.name):
+                continue
+            m = _LAUNCHED_NAME_RE.match(p.name)
+            if m is not None:
+                tasks.add(m.group("task"))
 
     return tasks
 
@@ -1087,24 +1130,55 @@ def baseline(home: Path, project: str) -> dict:
     would make re-runs *appear* harmless while still appending duplicate lines; the
     skip keeps the ledger physically clean too). Deliberate consequence: a file whose
     ledger state says deleted-but-it-exists stays an honest ``extra`` → DEGRADED — that
-    is real post-observation drift and MUST NOT be baselined away.
+    is real post-observation drift and MUST NOT be baselined away. Physical-line
+    idempotence needs one more guard (P2-2): a TORN TAIL (unparseable final line —
+    crash mid-append) is sealed with a newline BEFORE minting, mirroring
+    :func:`_seal_short_write` — otherwise the first minted event glues onto the partial
+    line (one corrupt line swallowing both) and a re-run, unable to see that relpath in
+    replay, would physically mint it AGAIN. Seal failure refuses the run (fail-closed;
+    ``refused`` in the result) rather than knowingly minting a corrupt first line.
+
+    HONEST COUNTING (P2-1): ``appended`` is the CONFIRMED-landed count — after the mint
+    loop the ledger is re-replayed and only relpaths that now hold a parseable event are
+    counted. :func:`record` is fail-open (an append failure degrades to the spool, or is
+    dropped entirely if even the spool is unwritable), so "record() was invoked N times"
+    is NOT evidence N events landed; ``unconfirmed`` carries the shortfall explicitly.
 
     SCOPE = exactly what verify can see (``_enumerate_tasks`` × ``_scan_actual``,
     covered AND unverifiable censused kinds — an UNVERIFIABLE kind's baseline event is
     inert for today's verdict but keeps a future promotion from re-saturating). A file
     verify cannot enumerate cannot DEGRADE it, so it is not baselined either.
 
-    Same ``ledger_shadow_projects`` gate as ``append`` (enforced by the CLI handler).
+    Same ``ledger_shadow_projects`` gate as ``append`` (enforced by the CLI handler,
+    which also fail-closes on a readiness-probe failure BEFORE calling this).
     """
-    ledger_state, _, _ = replay(home, project)
+    ledger_state, torn_tail, corrupt_lines = replay(home, project)
+    sealed = False
+    if torn_tail:
+        try:
+            fd = os.open(str(ledger_path(home, project)), os.O_WRONLY | os.O_APPEND)
+            try:
+                os.write(fd, b"\n")
+            finally:
+                os.close(fd)
+        except OSError as e:
+            return {"project": project, "refused": f"torn-tail seal failed: {e}"}
+        sealed = True
     filled: set[str] = set()
-    appended = 0
-    skipped = 0
+    skipped_existing = 0
+    skipped_cross_task = 0
     for task in sorted(_enumerate_tasks(home, project)):
         actual = _scan_actual(home, project, task)
         for rp, (kind, chash) in sorted(actual.items()):
-            if rp in ledger_state or rp in filled:
-                skipped += 1
+            if rp in ledger_state:
+                skipped_existing += 1
+                continue
+            if rp in filled:
+                # Same relpath already claimed under an earlier task THIS run — a
+                # cross-task duplicate (attribution yielded to the first claimer),
+                # NOT "existing history"; counted apart so the CLI never conflates
+                # the two (P1-α CLI-wording fix).
+                skipped_cross_task += 1
                 continue
             ref = LedgerWrite(
                 home=home,
@@ -1116,8 +1190,19 @@ def baseline(home: Path, project: str) -> dict:
             )
             record(ref, home / rp, op=OP_CREATE, content_hash=chash)
             filled.add(rp)
-            appended += 1
-    return {"project": project, "appended": appended, "skipped": skipped}
+    post_state, _, _ = replay(home, project)
+    confirmed = sum(1 for rp in filled if rp in post_state)
+    return {
+        "project": project,
+        "refused": None,
+        "appended": confirmed,
+        "attempted": len(filled),
+        "unconfirmed": len(filled) - confirmed,
+        "skipped_existing": skipped_existing,
+        "skipped_cross_task": skipped_cross_task,
+        "torn_tail_sealed": sealed,
+        "corrupt_lines": corrupt_lines,
+    }
 
 
 # ─── CLI: `handoff ledger {verify,tail,append,probe,baseline}` ────────────────────
@@ -1258,11 +1343,41 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
+        # P2-1: fail-closed readiness probe BEFORE minting (mirrors `ledger probe`).
+        # A fresh enablement with no ledger-state/ would otherwise silently drop every
+        # spool record of a failed append (`_spool_record` never first-mkdirs — by
+        # design) while the CLI still printed a healthy-looking count.
+        ok, reason = ensure_spool_ready(home, args.project)
+        if not ok:
+            print(
+                f"refused: readiness probe failed ({reason}) — run "
+                f"`handoff ledger probe --project {args.project}` and fix ledger-state/ "
+                "before baselining",
+                file=sys.stderr,
+            )
+            return 1
         result = baseline(home, args.project)
-        print(
+        if result.get("refused"):
+            print(f"refused: {result['refused']}", file=sys.stderr)
+            return 1
+        line = (
             f"baseline: {result['project']} appended={result['appended']} "
-            f"skipped(existing-history)={result['skipped']}"
+            f"(confirmed-landed of {result['attempted']} attempted) "
+            f"skipped(existing-history)={result['skipped_existing']} "
+            f"skipped(cross-task-duplicate)={result['skipped_cross_task']}"
         )
+        if result["torn_tail_sealed"]:
+            line += " [torn tail sealed before minting]"
+        if result["corrupt_lines"]:
+            line += f" [pre-existing corrupt_lines={result['corrupt_lines']} — see verify]"
+        print(line)
+        if result["unconfirmed"]:
+            print(
+                f"⚠️  baseline: {result['unconfirmed']} event(s) did NOT land in the "
+                "ledger (append failed — check ledger-state/spool.jsonl); fix and re-run.",
+                file=sys.stderr,
+            )
+            return 1
         return 0
 
     return 2

@@ -279,10 +279,11 @@ _ledger_hash16() {
 # launchd's env. stdout muted (never pollute a $(...) capture), stderr → launcher log.
 # HARD-bounded on BOTH paths: the absolute timeout binary (with `-k 3` — TERM at the
 # limit, KILL 3s later, mirroring run_with_timeout's TERM→sleep→KILL and the sweep's
-# `-k 3`; a TERM-ignoring CLI can no longer wedge this path) when present, else the
-# script's own run_with_timeout bg+poll+kill wrapper (defined further down; bash resolves
-# function calls at CALL time, and the first ledgered write happens deep inside the main
-# loop).
+# `-k 3`; a TERM-ignoring CLI can no longer wedge this path — `-k` support is probed
+# once per process and a flagless call is used when the override binary lacks it, see
+# P2-3 below) when present, else the script's own run_with_timeout bg+poll+kill wrapper
+# (defined further down; bash resolves function calls at CALL time, and the first
+# ledgered write happens deep inside the main loop).
 ledger_append() {
     local project="$1" task="$2" kind="$3" op="$4" relpath="$5" chash="${6:-}" reason="${7:-}"
     [ -x "$HANDOFF_LEDGER_BIN" ] || return 0
@@ -292,7 +293,22 @@ ledger_append() {
     [ -n "$chash" ] && set -- "$@" --content-hash "$chash"
     [ -n "$reason" ] && set -- "$@" --delete-reason "$reason"
     if [ -n "${HANDOFF_TIMEOUT_CMD:-}" ]; then
-        "$HANDOFF_TIMEOUT_CMD" -k 3 "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
+        # 1b-2 fix2 P2-3: `-k` is a GNU/BSD-ism — an operator-supplied override binary
+        # (busybox-style timeout) may not know it, and would then fail EVERY append:
+        # `|| true` keeps the launcher alive, but the ledger channel dies silently
+        # (observability death, no alarm). Probe the binary ONCE per process (cheap
+        # `-k 1 1 true` trial run — more robust than parsing --help text); unsupported
+        # ⇒ fall back to a flagless bounded call (TERM-only, the pre-`-k` contract).
+        if [ -z "${_LEDGER_TK_PROBED:-}" ]; then
+            _LEDGER_TK_PROBED=1
+            _LEDGER_TK_OK=""
+            "$HANDOFF_TIMEOUT_CMD" -k 1 1 true >/dev/null 2>&1 && _LEDGER_TK_OK=1
+        fi
+        if [ -n "${_LEDGER_TK_OK:-}" ]; then
+            "$HANDOFF_TIMEOUT_CMD" -k 3 "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
+        else
+            "$HANDOFF_TIMEOUT_CMD" "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
+        fi
     else
         run_with_timeout "$HANDOFF_LEDGER_TIMEOUT" "$@" >/dev/null 2>>"$LOG" || true
     fi

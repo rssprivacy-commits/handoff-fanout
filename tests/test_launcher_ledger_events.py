@@ -238,6 +238,90 @@ def test_open_uri_failure_emits_mv_back_pair_and_no_failed_ack_event(tmp_path: P
     assert state[f"{PROJECT}/launched/{events[1]['sidecar_relpath'].split('/')[-1]}"]["exists"] is False
 
 
+# ─── 1b-2 fix2 P2-3: HANDOFF_TIMEOUT_CMD override `-k` support is probed, not assumed ─
+
+
+def _busybox_timeout_stub(path: Path, sink: Path) -> None:
+    """A timeout binary that does NOT know `-k` (busybox-style): usage-errors on it,
+    otherwise consumes the duration and execs the command."""
+    path.write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$*" >> "{sink}"\n'
+        'if [ "$1" = "-k" ]; then echo "timeout: invalid option -- k" >&2; exit 1; fi\n'
+        "shift\n"
+        'exec "$@"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+def _gnu_timeout_stub(path: Path, sink: Path) -> None:
+    """A timeout binary that supports `-k <sec>` (GNU/BSD-style)."""
+    path.write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$*" >> "{sink}"\n'
+        'if [ "$1" = "-k" ]; then shift 2; fi\n'
+        "shift\n"
+        'exec "$@"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+def test_ledger_append_falls_back_flagless_when_timeout_override_lacks_dash_k(
+    tmp_path: Path,
+) -> None:
+    """An operator-supplied HANDOFF_TIMEOUT_CMD without `-k` support must NOT silently
+    kill every append (`|| true` hides the failure — the ledger channel would die with
+    no alarm): the launcher probes once and falls back to a flagless bounded call."""
+    ctx = _setup(tmp_path)
+    env = ctx["env"]
+    sink = tmp_path / "timeout-args.log"
+    stub = tmp_path / "stubs" / "busybox-timeout"
+    _busybox_timeout_stub(stub, sink)
+    env["HANDOFF_TIMEOUT_CMD"] = str(stub)
+
+    result = _run(env)
+    assert result.returncode == 0, result.stderr
+
+    # the ledger channel SURVIVED the -k-less override: full event set landed
+    events = _events(ctx["home"])
+    assert [(e["kind"], e["op"]) for e in events] == [
+        ("queue.uri", "delete"),
+        ("launched", "create"),
+        ("ack.spawned", "create"),
+        ("ack.submitted", "create"),
+    ], events
+
+    calls = sink.read_text(encoding="utf-8").splitlines()
+    probes = [c for c in calls if c.startswith("-k 1 1 ")]
+    appends = [c for c in calls if "ledger append" in c]
+    assert len(probes) == 1  # probed exactly once per process, not per append
+    assert appends and all(not c.startswith("-k") for c in appends)  # flagless fallback
+
+
+def test_ledger_append_uses_dash_k_when_timeout_override_supports_it(
+    tmp_path: Path,
+) -> None:
+    """With a `-k`-capable override the hardened TERM→KILL contract is kept (probe
+    passes → every real append carries `-k 3`)."""
+    ctx = _setup(tmp_path)
+    env = ctx["env"]
+    sink = tmp_path / "timeout-args.log"
+    stub = tmp_path / "stubs" / "gnu-timeout"
+    _gnu_timeout_stub(stub, sink)
+    env["HANDOFF_TIMEOUT_CMD"] = str(stub)
+
+    result = _run(env)
+    assert result.returncode == 0, result.stderr
+    events = _events(ctx["home"])
+    assert len(events) == 4, events
+
+    calls = sink.read_text(encoding="utf-8").splitlines()
+    appends = [c for c in calls if "ledger append" in c]
+    assert appends and all(c.startswith("-k 3 ") for c in appends)
+
+
 def test_gated_submit_path_also_ledgers_ack_submitted(tmp_path: Path) -> None:
     """HANDOFF_PRESS_NOW=0 (the LIVE plist's configuration — legacy window-guarded warm
     submit) must produce the exact same ledger shape: the instrumentation lives in the

@@ -17,6 +17,14 @@ verify 语义（per-file-kind × covered-op 三态，见 AC-1）的公理基础�
    `-delete`/`rmdir` 等教删措辞）——1b-2 fix1 正式补进方法：fix3 的指令文本扫描只跑了创建侧，
    教 `rm` 的删除侧是同一缺陷类（指令文本写者）的第三次盲区（第一次 `touch` 教写、第二次
    watchdog 恢复文案、第三次教删），扫描记录见 §1.1d。
+   **1b-2 fix2 方法层治本（第四次复发后废动词扫、改目标扫）**：按**动词**（touch/rm/mv/cat>…）
+   grep 教写指令是一个**开放集**——动词变体永远扫不完（第四次复发实证：fix1 宣称「双侧齐扫」，
+   却在与已录 `rm`-teach 同一个 f-string 块里漏掉两行外的 `touch`-teach）。自 fix2 起权威方法
+   改为**目标封闭扫描**（§1.1e）：枚举扫描范围内所有字符串字面量/f-string/heredoc/文案行里
+   **出现 censused relpath 形状**（`queue/`/`ack/`/`launched/`/`batches/` 目录形状 + 22 kind 的
+   文件名后缀形状，含 `{task_id}.uri` 式变量拼接）的位置，逐处人工归类「教写指令/纯描述/读方」。
+   目标集合对 census 封闭，动词开放性问题消失；本步骤 3 的动词清单降级为辅助分类词汇、不再是
+   扫描入口。
 4. **普查自证**：宽模式（idiom 全集，见下）与窄模式（本表 in-scope 清单）双跑 diff，见 §5。
 5. 产物即本文件：封闭 in-scope 清单 + kind 枚举 + 每 kind 可能写者集合 + verify 的 expected 计算
    来源 + `atomic_replace` temp 路径归一化规则。
@@ -35,10 +43,10 @@ task-id 无关——task-id 是 relpath 的变量部分，不是 kind 的一部�
 | kind | relpath 模式 | create/update 写者 | delete 写者 | 1a 判定 |
 |---|---|---|---|---|
 | `queue.md` | `queue/<task>.md` | dump.py（`atomic_replace`，含 batch sub-task / fan-in 复用同 kind）；watchdog.py `_dump_degraded_fan_in`（mode 3，`watchdog.py:331`）`atomic_replace`——**1b 起线程 `ledger=`** | （从不删） | **covered**（1b：watchdog.py 降级 fan-in 路径已接 facade，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
-| `queue.uri` | `queue/<task>.uri` | dump.py, spawn.py（`atomic_replace`）；watchdog.py `_dump_degraded_fan_in`（`watchdog.py:337-340`）**1b 起线程 `ledger=`**；launcher mv-back 写回（3 处 restore 路径，**1b-2 起经绝对路径 CLI 接入**，见 §1.1c） | dump.py, spawn.py（`ledger_unlink`）；launcher `mv "$URI_FILE" "$LAUNCHED_FILE"` dispatch 消费（**1b-2 起经绝对路径 CLI 接入**）；**prune.py terminal-task 清扫裸 `f.unlink(missing_ok=True)`（`SIDECAR_EXTS` 含 `"uri"`，未接 facade）** | **UNVERIFIABLE**（1b-2 收敛：launcher mv 双侧四处全部接入后，仅剩 **prune.py 这一个 uncovered delete 写者**——prune.py 不在 1b-2 可动文件清单（brief §4 红线），如实保持 UNVERIFIABLE 禁凑 covered，移交后续切片接 `ledger_unlink` 后方可 promote） |
+| `queue.uri` | `queue/<task>.uri` | dump.py, spawn.py（`atomic_replace`）；watchdog.py `_dump_degraded_fan_in`（`watchdog.py:337-340`）**1b 起线程 `ledger=`**；launcher mv-back 写回（3 处 restore 路径，**1b-2 起经绝对路径 CLI 接入**，见 §1.1c）；**out-of-band**（`watchdog.py:425` mode-6（529-suspected）恢复手册教操作者/AI `touch <queue/task.uri>` 重派路径——1b-2 fix2 目标封闭扫描发现，见 §1.1e） | dump.py, spawn.py（`ledger_unlink`）；launcher `mv "$URI_FILE" "$LAUNCHED_FILE"` dispatch 消费（**1b-2 起经绝对路径 CLI 接入**）；**prune.py terminal-task 清扫裸 `f.unlink(missing_ok=True)`（`SIDECAR_EXTS` 含 `"uri"`，未接 facade）** | **UNVERIFIABLE**（1b-2 fix2 改真：fix1 版此格声称「仅剩 prune.py 这一个 uncovered 写者、接上即可 promote」为**假**——目标封闭扫描发现 `watchdog.py:425` mode-6 touch-teach 同样挡着。现知**两个独立** uncovered 写者：① prune.py 裸 unlink（不在 1b-2 可动清单，移交后续切片）② mode-6 教写指令文本（教学文案不可 facade 化）——即便后续接上 prune.py，本 kind 仍恒 UNVERIFIABLE，除非 mode-6 文案改造另行立项） |
 | `queue.singlepane` | `queue/<task>.singlepane` | dump.py（`write_text`→`ledger_write_text`）, spawn.py（`atomic_replace`） | dump.py, spawn.py（`ledger_unlink`）；gc_singlepane.py `_quarantine()`（`gc_singlepane.py:220`）`shutil.move` 进 `_gc_quarantine/`（`op=quarantine`）——**1b 起经 `ledger_quarantine()`**；**out-of-band**（`watchdog.py:923` `_mark_stale_spawn`（live mode-5）清理指引教操作者/AI `rm <queue/task.singlepane>`——1b-2 fix1 删除侧指令文本扫描发现，见 §1.1d） | **UNVERIFIABLE**（1b-2 fix1：AC-1 复位 1b-1 的 promotion——gc_singlepane 的 facade 修复仍在且有效，但 watchdog.py mode-5 教删文案是另一个（删除侧）out-of-band 写者，任一 uncovered 写者 → 整 kind 恒 UNVERIFIABLE） |
 | `queue.done` | `queue/<task>.done` | dump.py（`touch`→`ledger_touch`）；**codex_audit.py succession relay（`codex_audit.py:2575-2587`）1b 起经 `ledger_write_text`**；**out-of-band**（`templates.py:338` 教 STOP 控制块 `touch {handoff_home}/{project}/queue/{task}.done`；`retro_gate.py:480` 教 blocked-retro 放弃路径 `touch {queue_dir}/{task}.done`） | （从不删；终态） | **UNVERIFIABLE**（fix3 P1-α → 1b-1 收敛：codex_audit.py 的 python 直写已在 1b 接 facade，仅剩**两个** out-of-band 指令文本写者——`templates.py:338` STOP 控制块 + `retro_gate.py:480` blocked-retro 放弃路径，均教 AI session 裸 `touch`——使本 kind 恒 UNVERIFIABLE） |
-| `queue.BLOCKED.md` | `queue/<task>.BLOCKED.md` | dump.py（2 处 `write_text`→`ledger_write_text`：`write_active_dump` blocked 分支 + `_write_worktree_block`）；**out-of-band**（`templates.py:165`/`:176`/`:482` 教 AI session `echo`/heredoc 手写）；**watchdog.py `_mark_orphan`（mode 5，`watchdog.py:870`）1b 起线程 `ledger=`** | dump.py（2 处 `ledger_unlink`：active-supersede + `_write_worktree_block`）；**out-of-band**（`retro_gate.py:479` 裁决路径文案教主人/AI `rm <queue/task.BLOCKED.md>`——1b-2 fix1 删除侧扫描补记，判定本就 UNVERIFIABLE 不变） | **UNVERIFIABLE**（fix2 P1-B → 1b-1 收敛：watchdog.py mode-5 与 retro_gate.py `_write_blocked_md` 的 python 写者 1b 均已接 facade，仅剩**一个** out-of-band 写者——`templates.py:165`/`:176`/`:482` 教 AI session `echo`/heredoc 手写——使本 kind 恒 UNVERIFIABLE） |
+| `queue.BLOCKED.md` | `queue/<task>.BLOCKED.md` | dump.py（2 处 `write_text`→`ledger_write_text`：`write_active_dump` blocked 分支 + `_write_worktree_block`）；**out-of-band**（`templates.py:165`/`:176`/`:482` 教 AI session `echo`/heredoc 手写）；**out-of-band**（`watchdog.py:426` mode-6（529-suspected）恢复手册教操作者/AI `touch <queue/task.BLOCKED.md>` 放弃路径——1b-2 fix2 目标封闭扫描发现，见 §1.1e）；**watchdog.py `_mark_orphan`（mode 5，`watchdog.py:870`）1b 起线程 `ledger=`** | dump.py（2 处 `ledger_unlink`：active-supersede + `_write_worktree_block`）；**out-of-band**（`retro_gate.py:479` 裁决路径文案教主人/AI `rm <queue/task.BLOCKED.md>`——1b-2 fix1 删除侧扫描补记，判定本就 UNVERIFIABLE 不变） | **UNVERIFIABLE**（fix2 P1-B → 1b-1 收敛：watchdog.py mode-5 与 retro_gate.py `_write_blocked_md` 的 python 写者 1b 均已接 facade；剩余 out-of-band 写者——`templates.py:165`/`:176`/`:482` 教手写 + `watchdog.py:426` mode-6 教 `touch`（1b-2 fix2 补录，fix1 版「仅剩一个 out-of-band 写者」计数不实）——任一都使本 kind 恒 UNVERIFIABLE） |
 | `queue.heartbeat` | `queue/<task>.heartbeat` | **out-of-band**（`templates.py:279` 教 AI session 裸 `touch`） | dump.py（`ledger_unlink`，终态清理，2 处） | **UNVERIFIABLE**（create 侧不可判） |
 | `ack.worktree` | `ack/<task>.worktree` | dump.py, spawn.py（`atomic_replace`） | spawn.py（`ledger_unlink`，rollback）；worktree.py GC reclaim（`worktree.py:1402`/`:1425`）——**1b 起经 `ledger_unlink()`** | **covered**（1b：worktree GC 的 delete-族写者已接 `ledger_unlink()`，唯一 uncovered 写者关闭，promoted from UNVERIFIABLE） |
 | `ack.queued` | `ack/<task>.queued` | dump.py（`write_text`→`ledger_write_text`） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **covered** |
@@ -66,7 +74,9 @@ in-scope facade 覆盖（fix3 时代的判断——1b-2 fix1 删除侧扫描发�
 写者里有一个 out-of-band/1b 写者；`queue.uri` 是另一种
 混合形态——create/update/delete 三侧全被 python facade 覆盖，但 launcher
 （`install/auto-continue.sh`，out-of-band bash）在 dispatch 时 `mv` 走它、在 defer/retry 路径
-又 `mv` 回来，是第四个不受 python 管辖、且会**改写 relpath 本身**的写者；`batch.sub.blocked`
+又 `mv` 回来，是第四个不受 python 管辖、且会**改写 relpath 本身**的写者（1b-2 fix2 目标封闭
+扫描又发现第五个：`watchdog.py:425` mode-6 恢复手册教 `touch` 重建 `.uri`，见 §1.1e——本段
+其余为历史推导）；`batch.sub.blocked`
 （fix3 新增）与前五者同形态——create 侧被 dump.py facade 覆盖，但 watchdog.py mode-4 打印给
 操作者/AI session 的恢复文案自己教 `touch {batch_dir}/{sub_id}.blocked`，是 create 侧的第二个
 （out-of-band）可能写者——按 AC-1 规则，只要一个 kind 存在**任一** uncovered 可能写者，整个 kind
@@ -79,7 +89,9 @@ in-scope facade 覆盖（fix3 时代的判断——1b-2 fix1 删除侧扫描发�
 （`SIDECAR_EXTS = ("heartbeat", "529-suspected", "uri")`）——fix3 §3 当年把 prune.py 归入「零命中」
 是因为当时 `queue.uri`/`queue.heartbeat` 本就 UNVERIFIABLE、命中不改判定；一旦 launcher 侧关闭、
 这个 python-uncovered delete 写者就成了决定性的一个，按 AC-1 本 kind 恒 UNVERIFIABLE（prune.py
-不在 1b-2 可动清单，禁凑 covered，移交后续切片）。`queue.heartbeat` / `batch.sub.heartbeat` /
+不在 1b-2 可动清单，禁凑 covered，移交后续切片。**1b-2 fix2 改真：prune.py 并非「决定性的一个」
+——`watchdog.py:425` mode-6 教写指令文本同为 uncovered 写者，见 §1.1e，两者独立各自足以挡
+promote**）。`queue.heartbeat` / `batch.sub.heartbeat` /
 `batch.sub.blocked`（out-of-band 指令文本教写）不受本切片影响，判定不变。
 
 **1b-2 fix1 复位（删除侧指令文本 · 同一缺陷类第三次盲区）**：上段三 kind promotion 里
@@ -257,7 +269,9 @@ mv（上表已接）与 python 侧 facade。
 mv-back；`install/dump-handoff.py` 是 70 行纯 exec 壳（零写 primitive）；prune.py 的
 `ACK_SIDECAR_EXTS = ("worker_reported",)` 刻意排除 `.spawned`/`.submitted`（其 docstring 明示
 「watchdog/autoclose 机制读的 ack 一律不删」）→ `ack.submitted`/`launched` 两 kind 全写者闭合，
-promote 成立。`queue.uri` 因 prune.py `SIDECAR_EXTS` 含 `"uri"` 的裸 unlink 不闭合，见 §1.1 表。
+promote 成立。`queue.uri` 不闭合：prune.py `SIDECAR_EXTS` 含 `"uri"` 的裸 unlink（delete
+侧）与 `watchdog.py:425` mode-6 教 `touch` 重建（create 侧，1b-2 fix2 目标封闭扫描发现），
+见 §1.1 表 + §1.1e。
 
 **fail-open 边界的诚实说明**：bash 侧 append 失败（CLI 缺失/timeout/refuse）**不落 spool**（python
 侧 `_spool_record` 是进程内 fallback，bash 进程无此通道）——漏发事件表现为 verify 的
@@ -292,14 +306,26 @@ fail-open 语义下主流程不被阻断，但 tick 时长会被拉长，部署�
 ```
 # python 侧（字符串字面量命中，人工滤掉代码调用/docstring）：
 grep -rn 'rm \|unlink\|shutil' src/handoff_fanout/ --include='*.py'
-grep -rnE '(-delete|rmdir |mv )' src/handoff_fanout/*.py   # 其余教删 idiom：零指令文本命中
+grep -rnE '(-delete|rmdir |mv )' src/handoff_fanout/*.py
 # bash 侧（打印/log 文案）：
 grep -nE '(echo|printf|log|LOG).*rm ' install/*.sh
 # node 侧：
-grep -rn 'rm \|unlink' extension/src/*.ts                  # 零命中
+grep -rn 'rm \|unlink' extension/src/*.ts
 ```
 
-**全部指令文本命中（7 处）逐条处置**：
+**自证注记改真（1b-2 fix2——fix1 版此处两条「零命中」为假记录）**：
+
+- 第二条 python 命令（`-delete|rmdir |mv`+空格）fix1 版标注「其余教删 idiom：零指令文本命中」
+  为**假**——实跑命中 `templates.py:634`（`mv 到 .recovery/{batch_id}/`，教移走 batch 半成品
+  repo 工作文件，目标非任何 kind relpath，已补入下表）；且 `templates.py:633` 教 `rm`（文案
+  `git checkout -- + rm)`——`rm` 后无空格，连第一条命令的「`rm`+空格」模式都匹配不到）两版
+  动词 grep 全漏，是「动词开放性」的又一实证（教删措辞不带尾空格即逃逸）。
+- node 侧命令 fix1 版标注「零命中」为**假**——实跑返回 **3 行**（`extension.ts:140`/`:315`、
+  `handoffClose.ts:38`），全部是英文单词子串误中（confi**rm**/a**rm**/fo**rm** 后跟空格即含
+  「rm+空格」），**零真实指令文本**；但如实记录应为「3 行命中、逐条核为假阳」而非「零命中」
+  ——自证注记必须与命令实际输出一致，否则复跑者会立刻发现记录为假。
+
+**全部指令文本命中（9 处）逐条处置**：
 
 | 位置 | 教删目标 | kind 归属 | 处置 |
 |---|---|---|---|
@@ -308,15 +334,87 @@ grep -rn 'rm \|unlink' extension/src/*.ts                  # 零命中
 | `watchdog.py:697`（mode-6 STOP_AUTO enforcement 文案） | `queue/<task>.529-suspected` | 非 kind | 不处置 |
 | `retro_gate.py:479`（blocked-md 裁决路径） | `queue/<task>.BLOCKED.md` | `queue.BLOCKED.md`（本就 UNVERIFIABLE） | note 补记删除侧写者，判定不变 |
 | `templates.py:343`（快捷指令表 `放行`→`rm STOP_AUTO`） | `{handoff_home}/STOP_AUTO` | 非 kind | 不处置 |
+| `templates.py:633`（DEGRADED 三选一裁决 B：`git checkout -- + rm` 回滚半成品）——**1b-2 fix2 补记：fix1 两版动词 grep 均漏（`rm` 后无空格）** | batch 半成品 repo 工作文件（git 树内，非 sidecar） | 非 kind | 不处置 |
+| `templates.py:634`（DEGRADED 三选一裁决 C：`mv 到 .recovery/{batch_id}/`）——**1b-2 fix2 补记：`mv`+空格 grep 实际命中、fix1 版假记「零命中」** | batch 半成品 repo 工作文件 → `.recovery/`（非 sidecar relpath） | 非 kind | 不处置 |
 | `templates.py:784`（诊断「可能原因」：batch_dir 被外部 rm） | 描述性文字、非指令 | 非 kind | 不处置 |
 | `auto-continue.sh:226`（HALT log 文案教 `rm .relock-failed`） | `$HANDOFF_ROOT/.relock-failed` | 非 kind | 不处置 |
 
-**结论**：对降级后剩余 **14 个 covered kind**（`ack.queued`/`ack.singlepane_busy`/`ack.old_ready`/
-`batch.manifest`/`batch.fanin_blocked`/`batch.sub.done`/`batch.sub.env`/`queue.md`/`ack.worktree`/
-`batch.corrupted`/`batch.fanin_env`/`batch.fanin_triggered`/`ack.submitted`/`launched`）的删除侧
-教删扫描**零新增命中**——watchdog.py:923 的两个命中即 P1-A 已降级的两 kind，其余命中全部落在
-非 kind 或本就 UNVERIFIABLE 的 kind 上；extension/src/*.ts 零命中。删除侧指令文本已正式并入
-§「方法」步骤 3 的 idiom 清单，后续每轮普查双侧齐扫。
+**结论（1b-2 fix2 改真 + 方法降级说明）**：对 14 个 covered kind 的删除侧教删扫描**零新增命中**
+仍成立——watchdog.py:923 的两个命中即 P1-A 已降级的两 kind，其余命中全部落在非 kind 或本就
+UNVERIFIABLE 的 kind 上；extension/src/*.ts 的 3 行命中全为英文子串假阳（见上「自证注记改真」）。
+但 fix1 版本节声称的「双侧齐扫」**没有扫干净**：与已录 `watchdog.py:424` rm-teach 同一个
+f-string 块里、两行之外的 `watchdog.py:425-426` touch-teach（创建侧）漏扫——动词扫描（本节方法）
+自 1b-2 fix2 起**降级为辅助手段**，权威扫描 = §1.1e 目标封闭扫描（该轮已把 :425/:426 补录进
+`queue.uri`/`queue.BLOCKED.md` 的写者名单，分类不变——两 kind 本就 UNVERIFIABLE）。
+
+### 1.1e 目标封闭扫描（1b-2 fix2 · 第四次复发的方法层根治 — 权威指令文本扫描法）
+
+**为什么废动词扫**：§1.1b/§1.1d 的历轮扫描都以**动词**（`touch`/`cat >`/heredoc/`rm`/`mv`…）为
+grep 入口——动词是开放集，四轮四次复发（教 touch → watchdog 恢复文案 → 教 rm → 本轮：与已录
+rm-teach 同一 f-string 块里两行外的 touch-teach 漏扫 + `rm)` 无尾空格逃逸 grep）。fix2 起权威
+方法反转方向：**从目标出发**——censused relpath 形状是**封闭集**（22 kind 的目录前缀 + 文件名
+形状），枚举扫描范围内所有含这些形状的字符串字面量位置，逐处归类。census 增 kind 时形状集合
+同步增，扫描完备性由目标集合定义、与教写动词的措辞无关。
+
+**方法与可复现命令**：python 侧用 ast 提取 `src/` 全量 `.py` 的字符串常量（含 f-string 字面量
+段、docstring），bash/ts 侧对 `install/*.sh` + `extension/src/*.ts` 做行级匹配；形状正则集 =
+目录形状 `queue/`、`ack/`（前置非字母数字断言防 pack/black 误中）、`launched/`、`batches/` +
+文件名形状 `\.uri\b`、`\.BLOCKED\.md`、`\.singlepane(?!_busy)\b`、`\.singlepane_busy`、
+`\.done\b`、`\.heartbeat\b`、`\.worktree\b`、`\.queued\b`、`\.old_ready\b`、`\.spawned\b`、
+`\.submitted\b`、`manifest\.json`、`fan-in\.env`、`_fanin_blocked`、`_fanin_triggered`、
+`_corrupted\b`、`\.blocked\b`、`\.md\b`、`\.env\b`（变量拼接形如 `{task_id}.uri` 同被后缀形状
+命中）。ast 按字符串**起始行**合并巨型模板块，故对指令文本重灾区（templates.py / watchdog.py）
+追加**物理行级**同形状 grep 复扫，保证块内每一物理教学行被单独过目；教删行本身不含形状字面量
+时（如 `watchdog.py:923` 的 `rm {spawned_path}…`），其**拼路径行**（`:909-:911` 的
+`f"{task_id}.spawned"`）必含形状被扫中——归类必须顺着字符串的**用途**追到消费点，不止看命中行。
+
+**本轮实跑规模**：全量 **474 个命中行**（python 字符串字面量 374 / bash 93 / ts 7）。逐行归类
+五桶：① kind 名/路径模板常量与代码构径（代码写面归 §3 primitive 普查管辖，不在本扫描职权）
+② docstring/注释/日志/诊断描述 ③ 读方指引（如 `auto-continue.sh:2375` 教主人**读** launched
+文件粘贴 prompt、succession 文案教「打开 queue/<task>.md 继续」）④ uncensused sidecar 家族
+（`ack.reclaim_*`/`ack.audit.*`/`ack.host_pid`/`ack.worker_reported`/override 等——`verify()`
+fail-safe 兜底，§1.1b 已知残差）⑤ **教写/教删指令文本**（决定性桶，两表如下）。
+`install/backup-handoff-state.sh`（纯 tar 归档读方）、`install/install.sh`（`ls` 读方）、
+`install/ledger-verify-sweep.sh`（跑 verify 读方）零写者命中；templates.py 物理行级复扫 24 行
+形状行全数过目。
+
+**⑤-A 教写/教删【censused kind relpath】全量命中（11 处物理教学点）**：
+
+| 位置 | 指令 | 目标 kind | 处置 |
+|---|---|---|---|
+| `templates.py:165` / `:176` | echo 教手写 | `queue.BLOCKED.md` | 已录（§1.1） |
+| `templates.py:279` | 教 `touch` | `queue.heartbeat` | 已录 |
+| `templates.py:338` | 教 `touch` | `queue.done` | 已录 |
+| `templates.py:482` | `cat >` heredoc | `queue.BLOCKED.md` | 已录 |
+| `templates.py:522` | 教 `touch` | `batch.sub.heartbeat` | 已录 |
+| `retro_gate.py:479` / `:480` | 教 `rm` / 教 `touch` | `queue.BLOCKED.md` / `queue.done` | 已录 |
+| `watchdog.py:277` | 教 `touch`（mode-4 放弃路径） | `batch.sub.blocked` | 已录 |
+| `watchdog.py:909-:911`→`:923` | 教 `rm`（mode-5 清理指引） | `ack.spawned` + `queue.singlepane` | 已录（fix1 §1.1d） |
+| ★ `watchdog.py:425` | 教 `touch`（mode-6 重派路径） | `queue.uri` | **新发现 → §1.1 表 + ledger.py note 补录；分类不变（本就 UNVERIFIABLE）** |
+| ★ `watchdog.py:426` | 教 `touch`（mode-6 放弃路径） | `queue.BLOCKED.md` | **新发现 → 同上补录；分类不变** |
+
+**⑤-B 教写/教删【非 kind 目标】命中（如实登记，零处置需求）**：
+
+| 位置 | 指令 | 目标 |
+|---|---|---|
+| `watchdog.py:424` / `:697` | 教 `rm` | `queue/<task>.529-suspected`（非 kind marker） |
+| `templates.py:343` | 教 `rm` | `{handoff_home}/STOP_AUTO` |
+| `templates.py:588` | 教 `touch` | `batches/{batch_id}/STOP`（batch 暂停 marker，22-kind 表无此条目——本轮新登记） |
+| `templates.py:633` / `:634` | 教 `rm` / 教 `mv 到 .recovery/` | batch 半成品 repo 工作文件（非 sidecar，§1.1d 表已录） |
+| `templates.py:141` 块内（§7.1/§7.9 bypass 段） | 教写 override JSON | `ack/<task>.retro.override.json`（uncensused ack.* 家族，fail-safe） |
+| `retro_gate.py:479`（裁决路径 2 的后半） | 教 `touch` | retro override 文件（`_override_path`，uncensused ack.* 家族——同行前半的 `rm` BLOCKED.md 教删已录 ⑤-A/§1.1d） |
+| `auto-continue.sh:226` | 教 `rm` | `$HANDOFF_ROOT/.relock-failed` |
+
+**据此重核全部 22 kind 写者名单的结论**：唯一变更 = `queue.uri` / `queue.BLOCKED.md` 各补录一个
+create 侧教写指令文本写者（`watchdog.py:425`/`:426`——两 kind 本就 UNVERIFIABLE，**分类不变**，
+但 `queue.uri` 的「仅剩 prune.py、接上即可 promote」复活路径声明被证伪，§1.1 表已改真）；
+**14 个 covered kind 在 ⑤-A 表零命中**（promotion 名单不变、无新降级）；其余 6 个 UNVERIFIABLE
+kind 的既有写者名单与扫描输出零矛盾。COVERED 计数维持 **14/22**。
+
+**诚实边界（已知残差声明）**：本法覆盖「字符串字面量里含 relpath 形状」的教学文本；若未来某教学
+文案的路径全部经变量在运行时拼出（字面量里不含任何形状），单靠本扫描会漏——本轮 474 命中已核
+实现存教学点位全部以字面量形状出现（含拼路径行），该逃逸面目前为空集，如实记为方法边界而非
+「不存在」。
 
 ### 1.2 显式排除（不进 1a 账本，理由记录 — 不是遗漏，是 scope 决策）
 
@@ -549,12 +647,13 @@ busy/retro/batch 等特定场景才会出现）——design v3.3 外脑测算「
 **`queue.BLOCKED.md`（涉 BLOCKED 场景时）/ `queue.uri` / `queue.heartbeat` / `queue.done`
 （fix3 新增）/ `ack.spawned` / `queue.singlepane`（后两者 1b-2 fix1 降级，见 §1.1d）判
 `UNVERIFIABLE`**
-（`queue.uri` 因 prune.py 裸 unlink（1b-2 重扫确认，launcher mv 已接入后剩的那一个 uncovered
-delete 写者）；`queue.BLOCKED.md` 因 templates.py 的 out-of-band 教写 + retro_gate.py:479 教删、
-`queue.done` 因 templates.py/retro_gate.py 两处指令文本教写——这两个 kind 的 python 写者 1b-1
-已接 facade，但 out-of-band 写者仍在，按 AC-1 恒 `UNVERIFIABLE`，见 §1.1b；`queue.heartbeat` 是
-AI-session `touch` 的部分；`ack.spawned`/`queue.singlepane` 因 watchdog.py:923 mode-5 清理指引
-教删，见 §1.1d）。
+（`queue.uri` 因 prune.py 裸 unlink（delete 侧）+ watchdog.py:425 mode-6 教 `touch`（create 侧，
+1b-2 fix2 目标封闭扫描发现——「仅剩 prune.py 一个」的旧归因不实，见 §1.1e）；`queue.BLOCKED.md`
+因 templates.py 的 out-of-band 教写 + retro_gate.py:479 教删 + watchdog.py:426 mode-6 教
+`touch`（1b-2 fix2 补录）、`queue.done` 因 templates.py/retro_gate.py 两处指令文本教写——这两个
+kind 的 python 写者 1b-1 已接 facade，但 out-of-band 写者仍在，按 AC-1 恒 `UNVERIFIABLE`，见
+§1.1b；`queue.heartbeat` 是 AI-session `touch` 的部分；`ack.spawned`/`queue.singlepane` 因
+watchdog.py:923 mode-5 清理指引教删，见 §1.1d）。
 batch 相关 task（fan-in）会额外看到 `batch.corrupted`/`batch.fanin_env`/`batch.fanin_triggered`
 判 `OK`/`DEGRADED`（1b-1 已接 facade），仅 `batch.sub.blocked`（fix3 新增，仅 529-suspected 恢复
 场景，根因是 watchdog.py 自己打印的恢复文案）/ `batch.sub.heartbeat`（AI-session `touch`）仍判

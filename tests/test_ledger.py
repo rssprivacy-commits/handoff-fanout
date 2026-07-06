@@ -327,15 +327,16 @@ def test_queue_blocked_md_stays_unverifiable_on_out_of_band_writers(
 ) -> None:
     """1b closed watchdog.py's mode-5 orphan write (now threads `ledger=`) AND
     retro_gate.py's bare `open(..., "a")` (now routes through `ledger_append_text()`).
-    Two out-of-band instruction-text writers remain (prose, not code — unfixable
-    in-scope): templates.py's hand-write teaching (create side) and retro_gate.py:479's
-    `rm` teaching (delete side — recorded by the 1b-2 fix1 delete-side scan; the
-    judgment was already UNVERIFIABLE, the note is just complete now)."""
+    Three out-of-band instruction-text writers remain (prose, not code — unfixable
+    in-scope): templates.py's hand-write teaching (create side), retro_gate.py:479's
+    `rm` teaching (delete side — 1b-2 fix1 delete-side scan), and watchdog.py:426's
+    mode-6 give-up-path `touch` teaching (create side — 1b-2 fix2 target-closed scan;
+    the judgment was already UNVERIFIABLE, the writer list is just honest now)."""
     home = tmp_path / "handoff"
     project, task = "demo", "t1"
     assert "queue.BLOCKED.md" in ledger.UNVERIFIABLE_KINDS
     assert "queue.BLOCKED.md" not in ledger.COVERED_KINDS
-    assert len(ledger.UNVERIFIABLE_KINDS["queue.BLOCKED.md"]) == 2
+    assert len(ledger.UNVERIFIABLE_KINDS["queue.BLOCKED.md"]) == 3
     path = home / project / "queue" / f"{task}.BLOCKED.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     ledger.ledger_write_text(path, "# blocked", ledger=_ref(home, project, task, "queue.BLOCKED.md"))
@@ -1408,7 +1409,10 @@ def test_baseline_is_idempotent(tmp_path: Path) -> None:
     assert first["appended"] == 1
     second = ledger.baseline(home, project)
     assert second["appended"] == 0
-    assert second["skipped"] >= 1
+    # 1b-2 fix2 (P1-α CLI wording): the two skip reasons are counted APART — a re-run
+    # skip is existing-history, never mislabeled cross-task-duplicate (or vice versa).
+    assert second["skipped_existing"] >= 1
+    assert second["skipped_cross_task"] == 0
     # physically clean too: exactly one event line, not a growing duplicate tail
     assert len(ledger.tail(home, project, 100)) == 1
 
@@ -1522,3 +1526,167 @@ def test_events_by_source_counts_raw_lines_including_superseded(
     report = ledger.verify(home, project, task)
     assert report["manual_events"] == 0  # folded away — insufficient alone (the P2-4 point)
     assert report["events_by_source"] == {"python": 2, "cli-manual": 1}
+
+
+# ─── 1b-2 fix2 P1-α: launched ownership = exact reverse-parse (never prefix glob) ──
+
+
+def test_scan_actual_launched_exact_reverse_parse_fix_chain(tmp_path: Path) -> None:
+    """Fix-chain task naming (`sw-a` / `sw-a-fix1`) must never let the short-prefix task
+    steal the long-named task's launched files — the old `{task}-*.txt` glob did exactly
+    that (live collision: sw-coord-p40 claimed sw-coord-p40-e2e's file)."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    _stock_file(home, f"{project}/launched/sw-a-1781856333292868000.txt")
+    _stock_file(home, f"{project}/launched/sw-a-fix1-1781888809976483000.txt")
+
+    a = ledger._scan_actual(home, project, "sw-a")
+    fix1 = ledger._scan_actual(home, project, "sw-a-fix1")
+    assert set(a) == {f"{project}/launched/sw-a-1781856333292868000.txt"}
+    assert set(fix1) == {f"{project}/launched/sw-a-fix1-1781888809976483000.txt"}
+
+
+def test_scan_actual_launched_ignores_non_conforming_names(tmp_path: Path) -> None:
+    """A launched entry that doesn't reverse-parse as `<task>-<digits>.txt` belongs to no
+    task (unclaimable) — under the old glob, `sw-a-notes.txt` was claimable by `sw-a`."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    _stock_file(home, f"{project}/launched/sw-a-notes.txt")  # non-digit suffix
+    assert ledger._scan_actual(home, project, "sw-a") == {}
+    assert "sw-a" not in ledger._enumerate_tasks(home, project)
+
+
+def test_enumerate_tasks_includes_launched_only_task_via_exact_parse(tmp_path: Path) -> None:
+    """An orphan launched file (its task has no queue/ack/batch breadcrumb) gets its own
+    task entry — verify --all covers it and baseline can backfill it, instead of the
+    file dangling claimable-by-prefix."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    _stock_file(home, f"{project}/launched/orphan-task-42.txt")
+    assert ledger._enumerate_tasks(home, project) == {"orphan-task"}
+
+
+def test_baseline_fix_chain_attribution_and_verify_no_cross_claim(tmp_path: Path) -> None:
+    """The P1-α integration pin: with `sw-a` and `sw-a-fix1` coexisting, baseline mints
+    each launched file under its TRUE owner (the old first-claimer-wins glob minted a
+    permanent `task=sw-a` forgery for fix1's file — append-only, uncorrectable, leaving
+    the true owner extra→DEGRADED forever), and verify never crosses the boundary."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    _stock_file(home, f"{project}/launched/sw-a-100.txt", "a\n")
+    _stock_file(home, f"{project}/launched/sw-a-fix1-200.txt", "b\n")
+
+    result = ledger.baseline(home, project)
+    assert result["appended"] == 2
+    assert result["skipped_cross_task"] == 0  # old code: fix1's file yielded here
+
+    owner_by_relpath = {
+        e["sidecar_relpath"]: e["task"] for e in ledger.tail(home, project, 10)
+    }
+    assert owner_by_relpath == {
+        f"{project}/launched/sw-a-100.txt": "sw-a",
+        f"{project}/launched/sw-a-fix1-200.txt": "sw-a-fix1",
+    }
+
+    for task in ("sw-a", "sw-a-fix1"):
+        report = ledger.verify(home, project, task)
+        assert report["kinds"]["launched"]["state"] == ledger.STATE_OK, (task, report)
+        assert report["kinds"]["launched"]["extra"] == []
+        assert report["kinds"]["launched"]["missing"] == []
+
+
+def test_verify_does_not_count_other_tasks_launched_file(tmp_path: Path) -> None:
+    """verify(sw-a) with ONLY fix1's file on disk: the file belongs to sw-a-fix1, so it
+    must appear NOWHERE in sw-a's report (the old glob counted it as sw-a's extra —
+    here the launched kind rightly drops out of the report entirely, since sw-a has no
+    launched relpath at all)."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    _stock_file(home, f"{project}/launched/sw-a-fix1-200.txt")
+    report = ledger.verify(home, project, "sw-a")
+    stolen = f"{project}/launched/sw-a-fix1-200.txt"
+    for kind_report in report["kinds"].values():
+        assert stolen not in kind_report["extra"]
+        assert stolen not in kind_report["missing"]
+        assert stolen not in kind_report["content_mismatch"]
+    assert "launched" not in report["kinds"]  # no relpath ⇒ kind absent, not falsely OK
+
+
+# ─── 1b-2 fix2 P2-1: baseline probe fail-closed + confirmed-landed count ──────────
+
+
+def test_cli_baseline_refuses_on_probe_failure(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Fresh enablement with an unusable ledger-state/ (here: a FILE squatting the dir
+    path) must refuse BEFORE minting — the old flow minted, lost the append AND the
+    spool record (`_spool_record` never first-mkdirs), then printed appended=N."""
+    home = tmp_path / "handoff"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+    _stock_file(home, "demo/ack/t1.submitted")
+    state_dir = home / "demo" / "ledger-state"
+    state_dir.parent.mkdir(parents=True, exist_ok=True)
+    state_dir.write_text("squatter", encoding="utf-8")  # mkdir(exist_ok=True) → OSError
+
+    assert ledger.main(["baseline", "--project", "demo"]) == 1
+    err = capsys.readouterr().err
+    assert "readiness probe failed" in err
+    assert ledger.tail(home, "demo", 10) == []  # nothing minted
+
+
+def test_cli_baseline_reports_unconfirmed_when_appends_silently_fail(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """`appended` is confirmed-landed, never invocation-count: with the ledger dir path
+    squatted by a FILE every append fails into the spool — the CLI must print
+    appended=0, surface the shortfall loudly, and exit nonzero (the old code printed
+    appended=N with zero events on disk)."""
+    home = tmp_path / "handoff"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+    _stock_file(home, "demo/ack/t1.submitted")
+    (home / "demo" / "ledger").write_text("squatter", encoding="utf-8")
+
+    rc = ledger.main(["baseline", "--project", "demo"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "appended=0" in captured.out
+    assert "did NOT land" in captured.err
+    # the failure is auditable: the probe pre-created ledger-state/, so the spool
+    # captured every failed append instead of dropping them on the floor
+    spool = home / "demo" / "ledger-state" / "spool.jsonl"
+    assert spool.exists() and spool.read_text(encoding="utf-8").strip()
+
+
+# ─── 1b-2 fix2 P2-2: baseline seals a torn tail before minting ────────────────────
+
+
+def test_baseline_seals_torn_tail_no_glue_no_double_mint(tmp_path: Path) -> None:
+    """A torn tail (crash mid-append) must be sealed with a newline BEFORE the first
+    baseline event is appended — otherwise that event glues onto the partial line (one
+    corrupt line swallowing both) and a re-run physically double-mints it."""
+    home = tmp_path / "handoff"
+    project = "demo"
+    _stock_file(home, f"{project}/ack/t1.submitted")
+    ledger_file = ledger.ledger_path(home, project)
+    ledger_file.parent.mkdir(parents=True, exist_ok=True)
+    ledger_file.write_bytes(b'{"partial-torn-tail-no-newline')  # unparseable, no \n
+
+    result = ledger.baseline(home, project)
+    assert result["torn_tail_sealed"] is True
+    assert result["appended"] == 1  # confirmed-landed despite the torn tail
+    assert result["corrupt_lines"] == 1  # pre-existing damage surfaced, not hidden
+
+    # the minted event parses (it did NOT glue onto the torn line)
+    state, torn, corrupt = ledger.replay(home, project)
+    assert state[f"{project}/ack/t1.submitted"]["op"] == ledger.OP_CREATE
+    assert torn is False  # sealed — the corrupt line is closed, no longer a torn tail
+    assert corrupt == 1
+
+    # physical-line idempotence: a re-run mints nothing new
+    again = ledger.baseline(home, project)
+    assert again["appended"] == 0
+    assert again["torn_tail_sealed"] is False
+    raw_lines = [ln for ln in ledger_file.read_bytes().split(b"\n") if ln.strip()]
+    assert len(raw_lines) == 2  # sealed corrupt line + exactly ONE minted event
