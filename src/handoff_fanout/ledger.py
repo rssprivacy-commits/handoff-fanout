@@ -99,6 +99,18 @@ COVERED_KINDS: frozenset[str] = frozenset(
         # DELETE side has an out-of-band instruction-text writer, see below.)
         "ack.submitted",
         "launched",
+        # 1b-3 (census "node 写点表"): the §6c reclaim sidecars the VS Code extension
+        # writes. Writer closure per the target-closed scan (census §1.1e shapes
+        # `.reclaim_ack.json` / `.host_pid.json`):
+        #  * ack.reclaim_ack — create/update: extension.ts writeReclaimAck (sole write
+        #    chokepoint, instrumented via `handoff ledger append --source
+        #    vscode-extension`); delete: reclaim.py's two consume sites, routed through
+        #    `ledger_unlink()` (1b-3). No instruction-text writers.
+        #  * ack.host_pid — create/update: extension.ts writeHostPid (sole writer,
+        #    instrumented the same way); never deleted (prune.py ACK_SIDECAR_EXTS
+        #    deliberately excludes the §6c reclaim protocol files).
+        "ack.reclaim_ack",
+        "ack.host_pid",
     }
 )
 
@@ -196,6 +208,9 @@ _KIND_FILE: dict[str, tuple[str, str]] = {
     "ack.old_ready": ("ack", "{task}.old_ready"),
     "ack.spawned": ("ack", "{task}.spawned"),
     "ack.submitted": ("ack", "{task}.submitted"),
+    # 1b-3: §6c reclaim sidecars (node extension write points — census "node 写点表").
+    "ack.reclaim_ack": ("ack", "{task}.reclaim_ack.json"),
+    "ack.host_pid": ("ack", "{task}.host_pid.json"),
 }
 # batch.* kinds live one level deeper (batches/<batch_id>/...) and are scanned specially
 # by _scan_actual (a bare kind->template map can't express the extra path component).
@@ -953,7 +968,16 @@ def _read_epoch(home: Path, project: str) -> int:
 # wrongly claim it, and "ack.singlepane_busy.txt" before a hypothetical bare ".txt".
 
 _QUEUE_TASK_SUFFIXES = (".BLOCKED.md", ".md", ".uri", ".singlepane", ".done", ".heartbeat")
-_ACK_TASK_SUFFIXES = (".singlepane_busy.txt", ".worktree", ".queued", ".old_ready", ".spawned", ".submitted")
+_ACK_TASK_SUFFIXES = (
+    ".reclaim_ack.json",  # 1b-3: §6c node-written sidecars (longest first, no overlap)
+    ".host_pid.json",
+    ".singlepane_busy.txt",
+    ".worktree",
+    ".queued",
+    ".old_ready",
+    ".spawned",
+    ".submitted",
+)
 _BATCH_SUB_TASK_SUFFIXES = (".done", ".blocked", ".heartbeat", ".env")
 # batch-dir entries that are NOT a sub-task id's sidecar (design §1.1a "not a kind" list +
 # dump.py's own SPECIAL_MARKERS, which all start with "_") — excluded so e.g. "fan-in.env"
@@ -1242,12 +1266,23 @@ def _build_parser() -> argparse.ArgumentParser:
     # 1b-2 (launcher slice): the bash launcher (install/auto-continue.sh) emits its
     # events through THIS subcommand — bash has no facade import path, and the launchd
     # environment has no handoff console-script on PATH, so the launcher calls this CLI
-    # by absolute path. ``choices=`` is a CLOSED whitelist, not a free string: "python"
+    # by absolute path. 1b-3 adds the second machine identity on the same contract: the
+    # VS Code extension (extension/src/handoffLedger.ts) also has no facade import path
+    # and calls this CLI by absolute path, claiming --source vscode-extension --writer
+    # extension.ts. ``choices=`` is a CLOSED whitelist, not a free string: "python"
     # stays reserved for the real facade chokepoints (the anti-forgery invariant), and
     # argparse rejects anything outside the enum. Defaults reproduce the pre-1b-2
     # behavior exactly (no flag ⇒ cli-manual/cli-manual, no delete_reason).
-    p_append.add_argument("--source", choices=["cli-manual", "bash-launcher"], default="cli-manual")
-    p_append.add_argument("--writer", choices=["cli-manual", "auto-continue.sh"], default="cli-manual")
+    p_append.add_argument(
+        "--source",
+        choices=["cli-manual", "bash-launcher", "vscode-extension"],
+        default="cli-manual",
+    )
+    p_append.add_argument(
+        "--writer",
+        choices=["cli-manual", "auto-continue.sh", "extension.ts"],
+        default="cli-manual",
+    )
     p_append.add_argument(
         "--delete-reason",
         default=None,

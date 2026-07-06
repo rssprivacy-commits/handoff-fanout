@@ -87,7 +87,21 @@ from pathlib import Path
 
 from handoff_fanout import atomic
 from handoff_fanout import config as _config
+from handoff_fanout import ledger as _ledger
 from handoff_fanout import worktree as _worktree
+
+
+# ── HF-v2 1b-3 event ledger: writer-context builder for reclaim.py's own call sites ──
+# (census §1.1 "node 写点表" — the extension CREATES ack/<task>.reclaim_ack.json, this
+# module is its only DELETE writer). Mirrors dump.py's ``_lref`` (same signature/
+# semantics) — kept a separate per-module helper so ``writer`` is honest.
+def _lref(cfg: _config.Config, project: str, task: str, kind: str) -> _ledger.LedgerWrite | None:
+    if not cfg.ledger_enabled_for(project):
+        return None
+    if not _ledger.is_spool_ready_cached(cfg.home, project):
+        return None  # probe failed → fail-closed for the rest of this process (§3.1 R3)
+    return _ledger.LedgerWrite(home=cfg.home, project=project, task=task, kind=kind, writer="reclaim.py")
+
 
 # ── C7: the unified reclaim_failed reason enum (v4 + sw-6c-winclose — exactly 19) ──
 REASON_REF_FETCH_FAILED = "ref-fetch-failed"
@@ -918,7 +932,13 @@ def _terminate_pending_state(
     """Common terminal cleanup for a resolved pending: drop the extension ack + the
     pending state file, finalize the (possibly multi-member) request, release the lock."""
     with contextlib.suppress(OSError):
-        ack_file_path(cfg, project, task).unlink()
+        # 1b-3: ack.reclaim_ack is a censused kind (the extension minted its create) —
+        # its consume-delete gets a tombstone. The pending file below stays unledgered
+        # (uncensused §6c state file, census bucket ④).
+        _ledger.ledger_unlink(
+            ack_file_path(cfg, project, task),
+            ledger=_lref(cfg, project, task, "ack.reclaim_ack"),
+        )
     with contextlib.suppress(OSError):
         pf.unlink()
     _maybe_finalize_after_member(cfg, project, request_id, run_id)
@@ -1214,7 +1234,11 @@ def _process_request(
         # ack_timeout is rejected close-command-expired, so a stale pending can never
         # close a window a new spawn now occupies).
         with contextlib.suppress(OSError):
-            ack_file_path(cfg, project, task).unlink()  # clear any stale ack first
+            # clear any stale ack first (1b-3: ledgered — censused ack.reclaim_ack kind)
+            _ledger.ledger_unlink(
+                ack_file_path(cfg, project, task),
+                ledger=_lref(cfg, project, task, "ack.reclaim_ack"),
+            )
         issued_at = _now_iso()
         ack_timeout = min(cfg.reclaim_ack_timeout, EXT_ACK_TIMEOUT_CAP)
         atomic.atomic_replace(

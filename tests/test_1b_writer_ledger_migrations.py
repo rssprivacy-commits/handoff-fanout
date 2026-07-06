@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from handoff_fanout import config as _config
-from handoff_fanout import dump, gc_singlepane, ledger, retro_gate, watchdog
+from handoff_fanout import dump, gc_singlepane, ledger, reclaim, retro_gate, watchdog
 
 
 def _init_git(ws: Path) -> None:
@@ -320,3 +320,54 @@ def test_gc_singlepane_main_survives_ledger_unrelated_config_error(tmp_path, mon
     assert (home / "_gc_quarantine").exists()
     # Silent-OFF: no ledger event despite ``proj`` being nominally in ledger_shadow_projects.
     assert not [e for e in ledger.tail(home, "proj", 20) if e["kind"] == "queue.singlepane"]
+
+
+# ─── reclaim.py (1b-3): ack.reclaim_ack consume-delete → ledger_unlink tombstone ──
+
+
+def test_reclaim_terminate_pending_ledgers_ack_consume_delete(tmp_path: Path) -> None:
+    """1b-3: reclaim.py is the ONLY delete writer of the node-written (censused)
+    ``ack/<task>.reclaim_ack.json`` — ``_terminate_pending_state`` (the shared terminal
+    cleanup both consume sites funnel through) now routes it via ``ledger_unlink()``:
+    the consume mints a delete tombstone with the honest writer identity, while the
+    UNCENSUSED ``reclaim_pending.json`` unlink right next to it stays event-free."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    cfg = _cfg(home, project)
+    ack = reclaim.ack_file_path(cfg, project, task)
+    ack.parent.mkdir(parents=True)
+    ack.write_text('{"result": "done"}\n', encoding="utf-8")
+    pf = reclaim.pending_path(cfg, project, task)
+    pf.write_text("{}\n", encoding="utf-8")
+
+    reclaim._terminate_pending_state(cfg, project, task, "req-1", "run-1", pf)
+
+    assert not ack.exists()
+    assert not pf.exists()
+    events = ledger.tail(home, project, 20)
+    assert [e["kind"] for e in events] == ["ack.reclaim_ack"]  # pending stays unledgered
+    tombstone = events[0]
+    assert tombstone["op"] == ledger.OP_DELETE
+    assert tombstone["task"] == task
+    assert tombstone["writer"] == "reclaim.py"
+    assert tombstone["source"] == "python"
+    assert tombstone["sidecar_relpath"] == f"{project}/ack/{task}.reclaim_ack.json"
+
+
+def test_reclaim_terminate_pending_ledger_off_stays_silent(tmp_path: Path) -> None:
+    """Gate parity: a project NOT in ledger_shadow_projects keeps the exact pre-1b-3
+    behavior — files removed, zero events (``_lref`` → None → bare unlink)."""
+    home = tmp_path / "handoff"
+    project, task = "demo", "t1"
+    cfg = _config.Config(home=home)  # ledger_shadow_projects=[] (fail-closed default)
+    ack = reclaim.ack_file_path(cfg, project, task)
+    ack.parent.mkdir(parents=True)
+    ack.write_text('{"result": "done"}\n', encoding="utf-8")
+    pf = reclaim.pending_path(cfg, project, task)
+    pf.write_text("{}\n", encoding="utf-8")
+
+    reclaim._terminate_pending_state(cfg, project, task, "req-1", "run-1", pf)
+
+    assert not ack.exists()
+    assert not pf.exists()
+    assert ledger.tail(home, project, 20) == []

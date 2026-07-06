@@ -1136,6 +1136,68 @@ def test_cli_append_rejects_source_and_writer_outside_whitelist(
     assert ledger.tail(home, "demo", 10) == []  # nothing was recorded by any rejected call
 
 
+def test_node_extension_kinds_registered_and_covered() -> None:
+    """1b-3 (census "node 写点表"): the two §6c sidecars the VS Code extension writes are
+    censused kinds with closed writer sets — extension.ts is the sole create/update
+    writer (instrumented via the CLI), reclaim.py's consume-deletes route through
+    ledger_unlink, host_pid is never deleted (prune.py excludes the reclaim protocol)."""
+    for kind in ("ack.reclaim_ack", "ack.host_pid"):
+        assert kind in ledger.COVERED_KINDS
+        assert kind not in ledger.UNVERIFIABLE_KINDS
+    assert ledger._KIND_FILE["ack.reclaim_ack"] == ("ack", "{task}.reclaim_ack.json")
+    assert ledger._KIND_FILE["ack.host_pid"] == ("ack", "{task}.host_pid.json")
+
+
+def test_enumerate_tasks_reverses_node_extension_sidecars(tmp_path: Path) -> None:
+    """A task whose ONLY breadcrumb is a node-written §6c sidecar must still enumerate
+    (verify --all covers it; baseline can backfill it) — and the reclaim_pending.json
+    producer state file must NOT enumerate (uncensused, census bucket ④)."""
+    home = tmp_path / "handoff"
+    ack = home / "demo" / "ack"
+    ack.mkdir(parents=True)
+    (ack / "t-pid.host_pid.json").write_text("{}\n", encoding="utf-8")
+    (ack / "t-ack.reclaim_ack.json").write_text("{}\n", encoding="utf-8")
+    (ack / "t-pending.reclaim_pending.json").write_text("{}\n", encoding="utf-8")
+    assert ledger._enumerate_tasks(home, "demo") == {"t-pid", "t-ack"}
+
+
+def test_cli_append_vscode_extension_event_verifies_ok(tmp_path: Path, monkeypatch) -> None:
+    """1b-3 extension contract end-to-end (CLI side): the whitelisted machine identity
+    ``--source vscode-extension --writer extension.ts`` lands on the event, is NOT
+    counted as a hand-forged manual event, and a hash-matching on-disk sidecar verifies
+    the kind OK."""
+    home = tmp_path / "handoff"
+    ack = home / "demo" / "ack"
+    ack.mkdir(parents=True)
+    monkeypatch.setenv("HANDOFF_HOME", str(home))
+    (home / "config.json").write_text('{"ledger_shadow_projects": ["demo"]}', encoding="utf-8")
+
+    data = b'{"pid": 4242}\n'
+    (ack / "t1.host_pid.json").write_bytes(data)
+    rc = ledger.main(
+        [
+            "append",
+            "--project", "demo",
+            "--task", "t1",
+            "--kind", "ack.host_pid",
+            "--op", "create",
+            "--relpath", "demo/ack/t1.host_pid.json",
+            "--source", "vscode-extension",
+            "--writer", "extension.ts",
+            "--content-hash", ledger.content_hash16(data),
+        ]
+    )
+    assert rc == 0
+    events = ledger.tail(home, "demo", 10)
+    assert events[0]["source"] == "vscode-extension"
+    assert events[0]["writer"] == "extension.ts"
+
+    report = ledger.verify(home, "demo", "t1")
+    assert report["manual_events"] == 0  # machine identity, not a hand-forged event
+    assert report["events_by_source"] == {"vscode-extension": 1}
+    assert report["kinds"]["ack.host_pid"]["state"] == ledger.STATE_OK
+
+
 def test_cli_append_bash_launcher_source_writer_and_delete_reason(
     tmp_path: Path, monkeypatch
 ) -> None:
