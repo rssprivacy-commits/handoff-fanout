@@ -302,6 +302,39 @@ def test_fallback_weak_mtime_proof_logs_hits(tmp_path, monkeypatch, claude_root)
     assert "G3-FALLBACK-WEAK-PASS" in log and "lesson.md" in log
 
 
+def test_fallback_weak_proof_ignores_prefix_sibling_launched(
+    tmp_path, monkeypatch, claude_root
+) -> None:
+    """1b-3 P2-1: a sibling task whose id chains by suffix (`<task>-fix1`) must not feed
+    the weak proof's launch timestamp — the pre-fix bare glob `<task>-*.txt` took
+    ``max(mtime)`` over the SIBLING's newer launched file too, pushing launch_ts past
+    the memory write and flipping a true WEAK_OK into a false WARN."""
+    home = _home(tmp_path, monkeypatch)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    launched = home / PROJECT / "launched"
+    launched.mkdir(parents=True)
+    own = launched / f"{SELF_TASK}-1781000000000000000.txt"
+    own.write_text("launch\n")
+    past = time.time() - 3600
+    os.utime(own, (past, past))
+    mem = _memory_dir(claude_root, ws)
+    (mem / "lesson.md").write_text("written during the session\n")  # mtime now > own launch
+    # The sibling's launched file is NEWER than the memory write — if it were (wrongly)
+    # claimed by SELF_TASK, max(mtime) would hide the sedimentation.
+    sibling = launched / f"{SELF_TASK}-fix1-1781000000000000001.txt"
+    sibling.write_text("sibling launch\n")
+    future = time.time() + 3600
+    os.utime(sibling, (future, future))
+
+    status, detail = mb.verify_sedimentation(
+        home=home, project=PROJECT, self_task=SELF_TASK, workspace=ws
+    )
+
+    assert status == mb.VERIFY_WEAK_OK
+    assert "lesson.md" in detail
+
+
 def test_fallback_no_evidence_warn_passes_with_audit_line(
     tmp_path, monkeypatch, claude_root
 ) -> None:

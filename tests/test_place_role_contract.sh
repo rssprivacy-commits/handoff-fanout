@@ -42,7 +42,10 @@ extract_fn() {
 }
 
 FNS="$WORK/funcs.sh"
-extract_fn maybe_place_window > "$FNS"
+# 1b-3 P2-2: maybe_place_window now calls the shared `-k` probe helper — extract it too.
+extract_fn _tk_probe > "$FNS"
+extract_fn maybe_place_window >> "$FNS"
+grep -q '^_tk_probe() {' "$FNS" || { echo "ERROR: could not extract _tk_probe"; exit 2; }
 grep -q '^maybe_place_window() {' "$FNS" || { echo "ERROR: could not extract maybe_place_window"; exit 2; }
 
 # the launcher's python the sidecar-read heredoc runs under (real python3, never bare none)
