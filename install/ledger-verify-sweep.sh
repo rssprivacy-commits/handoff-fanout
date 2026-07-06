@@ -1,4 +1,7 @@
-#!/bin/zsh
+#!/bin/bash
+# (1b-2 部署前隐患修 #1: shebang zsh→bash — zsh 每次执行都 source ~/.zshenv，其中无条件
+#  `export HANDOFF_HOME` 会覆盖调用方传入的自定义 HANDOFF_HOME → 测试隔离/自定义 home 调用
+#  被破坏；bash 非交互非登录 shell 不读任何 rc 文件，无此行为。)
 # ledger-verify-sweep.sh — HF-v2 Phase 1b hourly `handoff ledger verify --all` advisory
 # sweep (design audits/hf-v2-evolution-design.md v3.3 §3.1: "1b 把 handoff ledger verify
 # --all 挂进 hourly wrapper" + "DEGRADED 连续 ≥3 次 → osascript 通知 owner").
@@ -34,6 +37,27 @@ CONFIG="$HH/config.json"
 HANDOFF_BIN="${HANDOFF_BIN:-handoff}"
 TMO="${LEDGER_SWEEP_TIMEOUT:-60}"
 DEGRADED_THRESHOLD="${LEDGER_SWEEP_DEGRADED_THRESHOLD:-3}"
+# 1b-2 fix1 P1-C: sustained-alert re-notify interval — after the first threshold hit,
+# re-ring every N further consecutive DEGRADED runs (default 24 ≈ one day at the hourly
+# cadence). Pre-fix `-eq` rang exactly ONCE per saturation: under a long-lived DEGRADED
+# (e.g. pre-baseline migration noise) the single ring scrolls away and every SUBSEQUENT
+# real drift is silent forever. Guarded to a positive integer (0/garbage → default).
+RENOTIFY_EVERY="${LEDGER_SWEEP_RENOTIFY_EVERY:-24}"
+case "$RENOTIFY_EVERY" in (''|*[!0-9]*|0) RENOTIFY_EVERY=24 ;; esac
+# 1b-2 部署前隐患修 #2: osascript 环境探针 — Linux/无 GUI 环境（CI、ssh-only box）没有
+# osascript，通知必须降级为 stdout 告警而非静默吞掉（advisory sweep 的唯一出口不能无声消失）。
+# env-overridable（镜像 HANDOFF_BIN 惯例）: 测试用一个不存在的名字驱动降级分支，不必抠 PATH。
+OSASCRIPT_BIN="${LEDGER_SWEEP_OSASCRIPT:-osascript}"
+# 1b-2 fix1 P2-3: pin the config-parse python to the ABSOLUTE system interpreter — a bare
+# PATH `python3` can resolve to a wrapper shim (the launcher's :55-66 documents the same
+# hazard: the tob-modern-python uv-shim intercepts bare `python3` and exits non-zero),
+# which would make _shadow_projects silently print nothing → the whole sweep no-ops
+# forever with no signal. Mirrors auto-continue.sh's HANDOFF_PYTHON_CMD pattern:
+# absolute /usr/bin/python3 preferred, bare fallback only where it doesn't exist,
+# explicit env override always wins (tests / non-mac hosts).
+if [ -z "${LEDGER_SWEEP_PYTHON:-}" ]; then
+  if [ -x /usr/bin/python3 ]; then LEDGER_SWEEP_PYTHON=/usr/bin/python3; else LEDGER_SWEEP_PYTHON=python3; fi
+fi
 
 command -v "$HANDOFF_BIN" >/dev/null 2>&1 || {
   echo "[ledger-sweep] '$HANDOFF_BIN' CLI not on PATH — skip (fail-safe no-op)"
@@ -75,10 +99,10 @@ _counter_path() {
 }
 
 # _bump_and_maybe_notify <proj> <1|0> — a PERSISTENT (survives across sweep invocations)
-# consecutive-DEGRADED counter per project. Resets to 0 on a clean run; fires ONE
-# osascript notification the moment the count reaches $DEGRADED_THRESHOLD, then keeps
-# counting past it silently (no repeat-notification spam every subsequent hour) until a
-# clean run resets it.
+# consecutive-DEGRADED counter per project. Resets to 0 on a clean run. Sustained-alert
+# semantics (1b-2 fix1 P1-C): first ring the moment the count reaches
+# $DEGRADED_THRESHOLD, then one repeat ring every $RENOTIFY_EVERY further consecutive
+# DEGRADED runs (not every hour — bounded spam), until a clean run resets the counter.
 _bump_and_maybe_notify() {
   local proj="$1" degraded="$2"
   local cpath
@@ -95,8 +119,14 @@ _bump_and_maybe_notify() {
     n=0
   fi
   echo "$n" > "$cpath"
-  if [ "$n" -eq "$DEGRADED_THRESHOLD" ]; then
-    osascript -e "display notification \"$proj: handoff ledger verify --all DEGRADED ${n} 次连续\" with title \"HF-v2 ledger sweep\" subtitle \"$proj\" sound name \"Basso\"" >/dev/null 2>&1
+  if [ "$n" -ge "$DEGRADED_THRESHOLD" ] && [ $(( (n - DEGRADED_THRESHOLD) % RENOTIFY_EVERY )) -eq 0 ]; then
+    # 1b-2 隐患修 #2: 无 osascript（Linux/无 GUI）→ stdout 告警，不静默（advisory sweep 的
+    # 通知出口不能无声消失）；有 → 原通知路径不变。
+    if command -v "$OSASCRIPT_BIN" >/dev/null 2>&1; then
+      "$OSASCRIPT_BIN" -e "display notification \"$proj: handoff ledger verify --all DEGRADED ${n} 次连续\" with title \"HF-v2 ledger sweep\" subtitle \"$proj\" sound name \"Basso\"" >/dev/null 2>&1
+    else
+      echo "[ledger-sweep] notify: $proj DEGRADED x$n (no $OSASCRIPT_BIN — stdout fallback, non-GUI env)"
+    fi
   fi
 }
 
@@ -110,7 +140,7 @@ _bump_and_maybe_notify() {
 # entirely (iterates nothing) — never a fall-back to the all-dirs scan we are removing.
 _shadow_projects() {
   [ -f "$CONFIG" ] || return 0
-  python3 - "$CONFIG" 2>/dev/null <<'PY'
+  "$LEDGER_SWEEP_PYTHON" - "$CONFIG" 2>/dev/null <<'PY'
 import json, sys
 try:
     projs = json.load(open(sys.argv[1])).get("ledger_shadow_projects", [])
