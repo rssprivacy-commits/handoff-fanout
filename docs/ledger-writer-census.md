@@ -1,5 +1,10 @@
 # sidecar 变更者普查表 — Phase 1a 交付物一
 
+> **行号锚定（1b-3）**：本文件所有 file:line 引用以 **`439ecc6` 树**（1b-3 最后一笔代码 commit）
+> 为准，在代码全部定稿之后按最终树逐处实 grep 刷新（p82 lesson「行号 stale-at-birth」防复发：
+> 禁在改代码的同一编辑波里顺手写行号）。watchdog.py / templates.py / retro_gate.py / prune.py
+> 本切片未动，其行号与 fac44ed 树一致。
+
 权威规格 = `audits/hf-v2-evolution-design.md` v3.3 §1.2（机器化五步法）+ §6（1a scope）。本表是
 verify 语义（per-file-kind × covered-op 三态，见 AC-1）的公理基础：一个 kind 的三态判定完全由
 「这个 kind 在下表里是否每个可能写者都已 covered」决定，不靠猜测。
@@ -21,8 +26,9 @@ verify 语义（per-file-kind × covered-op 三态，见 AC-1）的公理基础�
    grep 教写指令是一个**开放集**——动词变体永远扫不完（第四次复发实证：fix1 宣称「双侧齐扫」，
    却在与已录 `rm`-teach 同一个 f-string 块里漏掉两行外的 `touch`-teach）。自 fix2 起权威方法
    改为**目标封闭扫描**（§1.1e）：枚举扫描范围内所有字符串字面量/f-string/heredoc/文案行里
-   **出现 censused relpath 形状**（`queue/`/`ack/`/`launched/`/`batches/` 目录形状 + 22 kind 的
-   文件名后缀形状，含 `{task_id}.uri` 式变量拼接）的位置，逐处人工归类「教写指令/纯描述/读方」。
+   **出现 censused relpath 形状**（`queue/`/`ack/`/`launched/`/`batches/` 目录形状 + 全部
+   censused kind 的文件名后缀形状——1b-2 时 22 kind、1b-3 起 24 kind，census 增 kind 时形状
+   集合同步增——含 `{task_id}.uri` 式变量拼接）的位置，逐处人工归类「教写指令/纯描述/读方」。
    目标集合对 census 封闭，动词开放性问题消失；本步骤 3 的动词清单降级为辅助分类词汇、不再是
    扫描入口。
 4. **普查自证**：宽模式（idiom 全集，见下）与窄模式（本表 in-scope 清单）双跑 diff，见 §5。
@@ -59,7 +65,9 @@ task-id 无关——task-id 是 relpath 的变量部分，不是 kind 的一部�
 | `ack.old_ready` | `ack/<task>.old_ready` | dump.py（`write_with_fsync`，经 `atomic.py` chokepoint） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **covered** |
 | `ack.spawned` | `ack/<task>.spawned` | `install/auto-continue.sh` `write_ack` chokepoint（唯一 create 写者，1 个 spawned 调用点——**1b-2 起经绝对路径 CLI 接入**，`--source bash-launcher`，见 §1.1c） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`）；**out-of-band**（`watchdog.py:923` `_mark_stale_spawn`（live mode-5）清理指引教操作者/AI `rm <ack/task.spawned>`——:909 拼 spawned 路径正是为了喂给这行 `rm`；1b-2 fix1 删除侧扫描发现，见 §1.1d） | **UNVERIFIABLE**（1b-2 fix1：1b-2 的 promotion 是超额声明——create 侧确已接入，但删除侧存在教删指令文本写者，按 AC-1 整 kind 恒 UNVERIFIABLE） |
 | `ack.submitted` | `ack/<task>.submitted` | `install/auto-continue.sh` `write_ack` chokepoint（唯一写者，7 个 submitted 调用点全走同一函数——**1b-2 起经绝对路径 CLI 接入**，见 §1.1c） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`） | **covered**（1b-2：同上，promoted from UNVERIFIABLE） |
-| `launched` | `launched/<task>-*.txt` | `install/auto-continue.sh` dispatch `mv "$URI_FILE" "$LAUNCHED_FILE"`（唯一 create 写者——**1b-2 起经绝对路径 CLI 接入**，见 §1.1c） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`，一次调用可覆盖多个 launched 文件）；launcher mv-back 3 处 restore（**1b-2 起经 CLI 接入**） | **covered**（1b-2：launcher create + mv-back delete 全部接入，promoted from UNVERIFIABLE） |
+| `launched` | `launched/<task>-*.txt` | `install/auto-continue.sh` dispatch `mv "$URI_FILE" "$LAUNCHED_FILE"`（唯一 create 写者——**1b-2 起经绝对路径 CLI 接入**，见 §1.1c） | dump.py（`ledger_unlink`，经 `handle_cleanup_orphan`，一次调用可覆盖多个 launched 文件——**1b-3 P1-1：归属改 `_LAUNCHED_NAME_RE` 精确反解**，治前缀 glob 偷删链式兄弟活任务文件+铸错 task tombstone，见 §1.1e followup〔已修〕）；launcher mv-back 3 处 restore（**1b-2 起经 CLI 接入**） | **covered**（1b-2：launcher create + mv-back delete 全部接入，promoted from UNVERIFIABLE） |
+| `ack.reclaim_ack` | `ack/<task>.reclaim_ack.json` | **1b-3 新登记（node 写点表 §1.1f）**：`extension/src/extension.ts` `writeReclaimAck`（唯一 create/update chokepoint，temp+rename；poll 腿/URI 腿/close_issued 三个调用点全走同一函数——**1b-3 起经绝对路径 CLI 接入**，`--source vscode-extension`） | reclaim.py `_terminate_pending_state`（`reclaim.py:938`）+ stale-ack 预清（`reclaim.py:1238`）——**1b-3 起经 `ledger_unlink()`**（此前裸 unlink） | **covered**（1b-3：create 侧 CLI 接入 + delete 侧 facade 接入，双侧闭合；目标封闭扫描零指令文本写者，见 §1.1f） |
+| `ack.host_pid` | `ack/<task>.host_pid.json` | **1b-3 新登记（node 写点表 §1.1f）**：`extension/src/extension.ts` `writeHostPid`（唯一写者，activate 时写 PID dead-man token，reload 重写=update——**1b-3 起经绝对路径 CLI 接入**） | （从不删——prune.py `ACK_SIDECAR_EXTS` 明示排除 §6c reclaim 协议文件〔`prune.py:45`〕；reclaim.py 只读） | **covered**（1b-3：唯一写者接入；目标封闭扫描零指令文本写者，见 §1.1f） |
 | `batch.manifest` | `batches/<batch>/manifest.json` | dump.py（`write_with_fsync`） | （从不删） | **covered** |
 | `batch.fanin_blocked` | `batches/<batch>/_fanin_blocked` | dump.py（`write_text`→`ledger_write_text`，经 `trigger_fan_in_if_ready`——watchdog.py 调用它时也**正确**线程 `cfg`，故这条路径仍 covered，见下方 watchdog.py 小节） | dump.py（`ledger_unlink`） | **covered** |
 | `batch.sub.done` | `batches/<batch>/<sub>.done` | dump.py（`write_with_fsync`） | （从不删） | **covered** |
@@ -219,11 +227,13 @@ ledger.py `COVERED_KINDS`）。**
 （`>` / `>>` / `mv` / `touch` / `tee` / `: >`，§1.2 步骤 1 bash 侧），逐点归类到已注册 22 kind
 或「非 kind」。`tee` 与 `touch` 在本脚本**零命中**（`touch` 仅出现在注释/教程文案里，且教的是
 `queue/<task>.heartbeat`——那是 spawn prompt 里 AI session 的写点，census 已记在 `queue.heartbeat`
-的 out-of-band 行）。行号以 **fac44ed 树**为准（1b-2 fix3 逐处 `sed -n` 核实刷新——fix2 在
-:279-292 区自插净 +16 行、其原版 census 行号 stale-at-birth；kind/语义不随行号漂移）。
+的 out-of-band 行）。行号以 **`439ecc6` 树**为准（1b-3 逐处实 grep 刷新——1b-3 P2-2 在
+ledger_append 区提出 `_tk_probe()` 共用 helper、place 路径加 probe-gated `-k 3` 分支，:295 之后
+全体行号下移；kind/语义不随行号漂移）。
 
 **接入形态（每处硬性双保险）**：写操作**成功之后**（committed-event）经
-`ledger_append()`（`auto-continue.sh:287`，收口 helper）调
+`ledger_append()`（`auto-continue.sh:303`，收口 helper；`-k` probe 自 1b-3 提为共用
+`_tk_probe()`〔`:295`〕，place 路径同用，见 P2-2）调
 `handoff ledger append`——绝对路径 `HANDOFF_LEDGER_BIN`（默认
 `/opt/homebrew/Caskroom/miniforge/base/bin/handoff`；launchd PATH 无 console-script）+
 `--source bash-launcher --writer auto-continue.sh`（CLI 侧 argparse **封闭白名单**：`ledger.py`
@@ -239,24 +249,24 @@ timeout 双路径（外部 `timeout` 二进制或脚本自带 `run_with_timeout`
 
 | 行号 | idiom | 目标 | kind 归类 | 处置 |
 |---|---|---|---|---|
-| `:124` | `>> "$LOG"`（log()，另有 :432/:1540/:1705/:1885/:2044 等 `>>"$LOG" 2>&1` 命令输出重定向族——fix2 版引的 :1679/:1859/:2018 三行实为空行/注释/普通语句、从未是 `$LOG` 重定向，1b-2 fix3 以实 grep 改真） | `auto-continue.log` | 非 kind（日志） | 不接 |
+| `:124` | `>> "$LOG"`（log()，另有 :444/:449/:458/:1558/:1723/:1903/:2062 等 `>>"$LOG" 2>&1` 命令输出重定向族——1b-3 实 grep 刷新，place 路径 `-k` 分支新增 :444/:449 两处） | `auto-continue.log` | 非 kind（日志） | 不接 |
 | `:185` | `: >` | `.auto-continue.drift-notified.<sha>`（HANDOFF_ROOT 级哨兵） | 非 kind | 不接 |
-| `:330` | `printf … > "$ack_file"`（**write_ack chokepoint**——全脚本 ack 族唯一写函数，24 个调用点：1×spawned + 7×submitted + 16×failed） | `ack/<task>.spawned` / `.submitted` / `.failed` | `ack.spawned` / `ack.submitted` = kind；`.failed` = 非 kind（census 先例不扩表） | **1b-2 接入**（:334-344 case 块，op 按写前存在性 create/update；failed 不发事件） |
-| `:1424` / `:1450` | `: >` | `.accessibility-warned` / `.lockprobe-unreliable-warned` | 非 kind | 不接 |
-| `:1597` | `printf … >` | `queue/<task>.deferred`（defer marker） | 非 kind（22-kind 表无此条目；同 `.stale-spawn` 不扩表先例） | 不接 |
-| `:1606` / `:2401` | `: >` | `<project>/.deferred-notified` | 非 kind | 不接 |
-| `:1655` | `printf … >` | `<project>/.unlock-cooldown` | 非 kind | 不接 |
-| `:1672` | `echo "$$" >` | `.unlock.lock/pid`（全局 unlock 互斥锁内 pid 文件） | 非 kind（liveness/锁，design §1.1 状态二分排除；注意这是 `.unlock.lock` **不是** `.spawn.lock`——后者空 dir 不变量不受影响） | 不接 |
-| `:1700` / `:1708` | `: >` | `.relock-failed` | 非 kind | 不接 |
-| `:2081` | `mv "$URI_FILE" "$LAUNCHED_FILE"`（dispatch 原子认领） | `queue/<task>.uri` → `launched/<task>-<ts>.txt` | `queue.uri` delete + `launched` create | **1b-2 接入**（:2089-2092，pre-hash :2079-2080（fix1 P2-2 起带 `[ -x ]` 门）；mv 失败=race lost 不发事件） |
-| `:2407` | `printf … >` | `queue/<task>.focus_contended` | 非 kind | 不接 |
-| `:2413` | `mv "$LAUNCHED_FILE" "$URI_FILE"`（focus-contended restore） | 反向 | `launched` delete + `queue.uri` create | **1b-2 接入**（:2414-2417，仅 mv 成功后发） |
-| `:2615` | 同上（re-locked-before-submit restore） | 反向 | 同上 | **1b-2 接入**（:2616-2619） |
-| `:2822` | 同上（open-URI-failed restore）——**中枢粗查只列了两处 restore（原 :2304/:2498），本处第 4 个 mv 写点为 1b-2 机器化枚举新发现** | 反向 | 同上 | **1b-2 接入**（:2823-2826） |
-| `:3027` / `:3030` | `>> "$audit"` | `ack/<task>.retro.retry_audit.jsonl` / `.audit.retry_audit.jsonl` | 非 kind（uncensused ack.* 家族，`verify()` fail-safe 兜底，§1.1b 已知残差） | 不接 |
-| `:3044` / `:3047` | `>`（noclobber 原子首写） | `ack/<task>.retro_overdue.txt` / `.audit_overdue.txt` | 非 kind（同上） | 不接 |
-| `:3222` / `:3236` / `:3253` / `:3260` / `:3306` | `printf … >` | `ack/<task>.autoclose_failed.txt` | 非 kind（同上） | 不接 |
-| `:3301` | `printf … >` | `ack/<task>.autoclose_done` | 非 kind（同上） | 不接 |
+| `:336` | `printf … > "$ack_file"`（**write_ack chokepoint**——全脚本 ack 族唯一写函数，24 个调用点：1×spawned + 7×submitted + 16×failed） | `ack/<task>.spawned` / `.submitted` / `.failed` | `ack.spawned` / `ack.submitted` = kind；`.failed` = 非 kind（census 先例不扩表） | **1b-2 接入**（:340-350 case 块，op 按写前存在性 create/update；failed 不发事件） |
+| `:1442` / `:1468` | `: >` | `.accessibility-warned` / `.lockprobe-unreliable-warned` | 非 kind | 不接 |
+| `:1616` | `printf … >` | `queue/<task>.deferred`（defer marker） | 非 kind（kind 表无此条目；同 `.stale-spawn` 不扩表先例） | 不接 |
+| `:1624` / `:2419` | `: >` | `<project>/.deferred-notified` | 非 kind | 不接 |
+| `:1673` | `printf … >` | `<project>/.unlock-cooldown` | 非 kind | 不接 |
+| `:1690` | `echo "$$" >` | `.unlock.lock/pid`（全局 unlock 互斥锁内 pid 文件） | 非 kind（liveness/锁，design §1.1 状态二分排除；注意这是 `.unlock.lock` **不是** `.spawn.lock`——后者空 dir 不变量不受影响） | 不接 |
+| `:1718` / `:1726` | `: >` | `.relock-failed` | 非 kind | 不接 |
+| `:2099` | `mv "$URI_FILE" "$LAUNCHED_FILE"`（dispatch 原子认领） | `queue/<task>.uri` → `launched/<task>-<ts>.txt` | `queue.uri` delete + `launched` create | **1b-2 接入**（:2107-2110，pre-hash :2097-2098（fix1 P2-2 起带 `[ -x ]` 门）；mv 失败=race lost 不发事件） |
+| `:2425` | `printf … >` | `queue/<task>.focus_contended` | 非 kind | 不接 |
+| `:2431` | `mv "$LAUNCHED_FILE" "$URI_FILE"`（focus-contended restore） | 反向 | `launched` delete + `queue.uri` create | **1b-2 接入**（:2432-2435，仅 mv 成功后发） |
+| `:2633` | 同上（re-locked-before-submit restore） | 反向 | 同上 | **1b-2 接入**（:2634-2637） |
+| `:2840` | 同上（open-URI-failed restore）——**中枢粗查只列了两处 restore，本处第 4 个 mv 写点为 1b-2 机器化枚举新发现** | 反向 | 同上 | **1b-2 接入**（:2841-2844） |
+| `:3045` / `:3048` | `>> "$audit"` | `ack/<task>.retro.retry_audit.jsonl` / `.audit.retry_audit.jsonl` | 非 kind（uncensused ack.* 家族，`verify()` fail-safe 兜底，§1.1b 已知残差） | 不接 |
+| `:3062` / `:3065` | `>`（noclobber 原子首写） | `ack/<task>.retro_overdue.txt` / `.audit_overdue.txt` | 非 kind（同上） | 不接 |
+| `:3240` / `:3254` / `:3271` / `:3278` / `:3324` | `printf … >` | `ack/<task>.autoclose_failed.txt` | 非 kind（同上） | 不接 |
+| `:3319` | `printf … >` | `ack/<task>.autoclose_done` | 非 kind（同上） | 不接 |
 
 **普查自证（bash 侧宽窄双跑）**：宽模式 =
 `grep -nE '(^|[^>&2])>{1,2} *"?\$|mv |touch |tee |: *>' install/auto-continue.sh`（滤注释与
@@ -273,7 +283,7 @@ mv（上表已接）与 python 侧 facade。
 `.spawned`+`.singlepane`+marker 的清理指引）——`.spawned` 的删除侧存在指令文本写者，promote
 不成立，`ack.spawned` 降回 UNVERIFIABLE（§1.1d）。`.submitted` 不在该 `rm` 行内（§1.1d 全量
 删除侧扫描零其他命中），其闭合性核对成立：create 只有 write_ack chokepoint（已接入）、delete
-只有 dump.py facade；`launched/` 的 create 只有 :2065 的 mv、delete 只有 dump.py facade + 3 处
+只有 dump.py facade；`launched/` 的 create 只有 :2099 的 mv、delete 只有 dump.py facade + 3 处
 mv-back；`install/dump-handoff.py` 是 70 行纯 exec 壳（零写 primitive）；prune.py 的
 `ACK_SIDECAR_EXTS = ("worker_reported",)` 刻意排除 `.spawned`/`.submitted`（其 docstring 明示
 「watchdog/autoclose 机制读的 ack 一律不删」）→ `ack.submitted`/`launched` 两 kind 全写者闭合，
@@ -360,9 +370,10 @@ f-string 块里、两行之外的 `watchdog.py:425-426` touch-teach（创建侧�
 **为什么废动词扫**：§1.1b/§1.1d 的历轮扫描都以**动词**（`touch`/`cat >`/heredoc/`rm`/`mv`…）为
 grep 入口——动词是开放集，四轮四次复发（教 touch → watchdog 恢复文案 → 教 rm → 本轮：与已录
 rm-teach 同一 f-string 块里两行外的 touch-teach 漏扫 + `rm)` 无尾空格逃逸 grep）。fix2 起权威
-方法反转方向：**从目标出发**——censused relpath 形状是**封闭集**（22 kind 的目录前缀 + 文件名
-形状），枚举扫描范围内所有含这些形状的字符串字面量位置，逐处归类。census 增 kind 时形状集合
-同步增，扫描完备性由目标集合定义、与教写动词的措辞无关。
+方法反转方向：**从目标出发**——censused relpath 形状是**封闭集**（census 当期全部 kind 的
+目录前缀 + 文件名形状：1b-2 时 22、1b-3 起 24），枚举扫描范围内所有含这些形状的字符串字面量
+位置，逐处归类。census 增 kind 时形状集合同步增，扫描完备性由目标集合定义、与教写动词的措辞
+无关。
 
 **方法与可复现命令**：python 侧用 ast 提取 `src/` 全量 `.py` 的字符串常量（含 f-string 字面量
 段、docstring），bash/ts 侧对 `install/*.sh` + `extension/src/*.ts` 做行级匹配；形状正则集 =
@@ -370,15 +381,16 @@ rm-teach 同一 f-string 块里两行外的 touch-teach 漏扫 + `rm)` 无尾空
 文件名形状 `\.uri\b`、`\.BLOCKED\.md`、`\.singlepane(?!_busy)\b`、`\.singlepane_busy`、
 `\.done\b`、`\.heartbeat\b`、`\.worktree\b`、`\.queued\b`、`\.old_ready\b`、`\.spawned\b`、
 `\.submitted\b`、`manifest\.json`、`fan-in\.env`、`_fanin_blocked`、`_fanin_triggered`、
-`_corrupted\b`、`\.blocked\b`、`\.md\b`、`\.env\b`（变量拼接形如 `{task_id}.uri` 同被后缀形状
-命中）。ast 按字符串**起始行**合并巨型模板块，故对指令文本重灾区（templates.py / watchdog.py）
+`_corrupted\b`、`\.blocked\b`、`\.md\b`、`\.env\b`、**`\.reclaim_ack\.json` / `\.host_pid\.json`
+（1b-3 随两新 kind 扩入——census 增 kind 时形状集合同步增的首次实践）**（变量拼接形如
+`{task_id}.uri` 同被后缀形状命中）。ast 按字符串**起始行**合并巨型模板块，故对指令文本重灾区（templates.py / watchdog.py）
 追加**物理行级**同形状 grep 复扫，保证块内每一物理教学行被单独过目；教删行本身不含形状字面量
 时（如 `watchdog.py:923` 的 `rm {spawned_path}…`），其**拼路径行**（`:909-:911` 的
 `f"{task_id}.spawned"`）必含形状被扫中——归类必须顺着字符串的**用途**追到消费点，不止看命中行。
 
 **本轮实跑规模**：全量 **474 个命中行**（python 字符串字面量 374 / bash 93 / ts 7）。逐行归类
 五桶：① kind 名/路径模板常量与代码构径（代码写面归 §3 primitive 普查管辖，不在本扫描职权）
-② docstring/注释/日志/诊断描述 ③ 读方指引（如 `auto-continue.sh:2391` 教主人**读** launched
+② docstring/注释/日志/诊断描述 ③ 读方指引（如 `auto-continue.sh:2409` 教主人**读** launched
 文件粘贴 prompt、succession 文案教「打开 queue/<task>.md 继续」）④ uncensused sidecar 家族
 （`ack.reclaim_*`/`ack.audit.*`/`ack.host_pid`/`ack.worker_reported`/override 等——`verify()`
 fail-safe 兜底，§1.1b 已知残差）⑤ **教写/教删指令文本**（决定性桶，两表如下）。
@@ -435,22 +447,88 @@ kind 的既有写者名单与扫描输出零矛盾。COVERED 计数维持 **14/2
 实现存教学点位全部以字面量形状出现（含拼路径行），该逃逸面目前为空集，如实记为方法边界而非
 「不存在」。
 
-**followup 记账（1b-2 fix3 如实登记两笔已知缺陷，本切片 DOC-ONLY 不修代码）**：
+**followup 记账（1b-2 fix3 登记的两笔缺陷——1b-3 双双已修）**：
 
-- `dump.py:2079`（`handle_cleanup_orphan`）用 `launched_dir.glob(f"{task_id}-*.txt")` 前缀 glob
-  归属 launched 文件——链式任务名互为前缀（如 `task` 与 `task-fix1`）时会偷删兄弟活任务的
-  launched 文件、并铸出记错 task 的 `op=delete` 事件（live home 实测 66 个前缀碰撞对）。
-  pre-existing、超本切片范围，**移交 1b-3 首项**（修法 = 复用 `ledger.py` `_LAUNCHED_NAME_RE`
-  精确反解归属过滤，同 fix2 P1-α 先例）。
-- `memory_baseline.py:193`（`_fallback_weak_proof`）同类前缀 glob（false-negative-only 弱证据
-  路径，爆炸半径小）——下次触碰该文件时对齐同一修法。
+- ~~`dump.py:2079`（`handle_cleanup_orphan`）前缀 glob 偷删~~ → **1b-3 P1-1 已修
+  （`6e71a9d`）**：`find_orphans` 的 launched 归属现为 glob 后逐个 `_LAUNCHED_NAME_RE`
+  精确反解、task 全等才收（`dump.py:2084-2089`，与 fix2 P1-α `_scan_actual` 同一单一真相源
+  正则）；碰撞对回归测试断言活兄弟文件幸存 + 账本零错铸 tombstone
+  （tests/test_handoff_orphan.py `test_cleanup_orphan_apply_spares_prefix_sibling_launched`）。
+- ~~`memory_baseline.py:193`（`_fallback_weak_proof`）同类前缀 glob~~ → **1b-3 P2-1 已修
+  （`439ecc6`）**：同一修法（`memory_baseline.py:198-203`），兄弟任务更新的 launched mtime
+  不再混入 `max()` 污染 launch_ts；碰撞对单测
+  （tests/test_memory_baseline.py `test_fallback_weak_proof_ignores_prefix_sibling_launched`）。
+
+**1b-3 目标封闭扫描（新增两形状 `\.reclaim_ack\.json` / `\.host_pid\.json` 的首轮全范围实跑）**：
+对 census 扫描范围全量（`src/` + `install/*.sh` + `extension/src/*.ts`）按两新形状（含裸
+`reclaim_ack`/`host_pid` 宽化词干）grep：python 侧 33 行命中（config.py 5〔`reclaim_ack_timeout`
+配置字段名词干误中，非路径形状〕/ ledger.py 9〔kind 注册与 census mirror 注释=代码构径桶①〕/
+reclaim.py 18〔路径构造函数 `:214`/`:222`、facade 调用 `:935-940`/`:1237-1240`=桶①，其余
+docstring/诊断文案=桶②〕/ prune.py 1〔排除清单注释=桶②〕）；ts 侧 16 行命中（extension.ts 8 +
+handoffLedger.ts 4 + handoffReclaim.ts 3 + handoffClose.ts 1——relpath 构造/kind 常量=桶①，
+其余注释=桶②；`handoffReclaim.ts:129` 的 relPath 构造即被插桩写者本身的喂入路径，非独立写者）；
+bash 侧（`install/*.sh`）**零命中**。**⑤ 教写/教删指令文本桶：零命中**——两新 kind 无
+out-of-band 写者，covered 判定的闭合性由本扫描背书（见 §1.1f）。
+
+### 1.1f node 写点表（1b-3 普查 + 接入处置 · node 侧五步法）
+
+**方法**：对 `extension/src/*.ts` 全量机器化枚举 node 写 idiom 全集（§1.2 步骤 1 node 侧
+allowlist `writeFileSync`，加扫 `mkdirSync`/`renameSync`/`unlinkSync`/`appendFileSync`/
+`rmSync`/`rmdirSync`/`copyFileSync`/`createWriteStream`/`fs.promises` 全族防漏）。实跑结果：
+**写原语命中仅 extension.ts 一个文件的两个函数块**（`handoffClose.ts`/`handoffReclaim.ts` 纯
+决策逻辑零写原语；`handoffLedger.ts` 为 1b-3 新增的账本发射模块、自身零 sidecar 写）。行号以
+`439ecc6` 树为准。
+
+| 位置 | idiom | 目标 | kind 归类 | 处置 |
+|---|---|---|---|---|
+| `extension.ts:70-98`（`writeReclaimAck`——§6c ack 族唯一写函数；poll 腿/URI 腿/close_issued 三调用点全走它） | `mkdirSync` + `writeFileSync`(tmp) + `renameSync` 原子替换 | `ack/<task>.reclaim_ack.json` | `ack.reclaim_ack` = kind（1b-3 新登记） | **1b-3 接入**（:84-94 committed-event，rename 落地后才发；op 按写前存在性 create/update〔:76〕，镜像 write_ack `_ack_op`） |
+| `extension.ts:110-145`（`writeHostPid`——PID dead-man token，activate 时写） | 同上 | `ack/<task>.host_pid.json` | `ack.host_pid` = kind（1b-3 新登记） | **1b-3 接入**（:131-141，同上；reload 重 activate 覆写=update） |
+
+**接入形态（镜像 §1.1c bash 双保险，第二个机器写者身份）**：写操作**成功之后**
+（committed-event）经 `extension/src/handoffLedger.ts` `ledgerAppend()` 调
+`handoff ledger append`——绝对路径（extension host 与 launchd 同病：PATH 无 console-script；
+默认 `/opt/homebrew/Caskroom/miniforge/base/bin/handoff`，与 bash 侧共用 `HANDOFF_LEDGER_BIN`
+env 旋钮）+ `--source vscode-extension --writer extension.ts`（CLI 侧 argparse 封闭白名单
+1b-3 扩为三值：`cli-manual|bash-launcher|vscode-extension` × `cli-manual|auto-continue.sh|
+extension.ts`，`ledger.py:1278/:1283`——`source:"python"` 仍只属真 facade，防伪不变量不破）+
+`HANDOFF_HOME` 显式注入（= extension 自身写 sidecar 的同一 root `~/.claude-handoff`，防 CLI
+config 默认 `~/.handoff` 岔家）+ fire-and-forget 硬界（spawn `timeout` 10s→SIGKILL，镜像
+`HANDOFF_LEDGER_TIMEOUT`）+ 全 fail-open（binary 缺失=零成本跳过〔X_OK 探测，镜像 `[ -x ]`
+门〕、spawn 同步异常吞、async `error` 事件挂监听防 uncaught——任何失败只进 output channel 日志，
+扩展原功能字节不变）。`detached+unref`：`writeReclaimAck` 的 close_issued ack 紧接
+`workbench.action.closeWindow` 杀 host——detach 让毫秒级 CLI 不随 host 陪葬；残余诚实声明=
+host 先死且 CLI 病态挂死时该子进程无界（接受：等价于漏发事件→verify extra→DEGRADED，绝不假
+OK）。**方案取舍（best-solution-selection 留痕）**：a) CLI 外呼（取）vs b) node 直写
+spool/events.jsonl（弃：绕开「writer 经受控入口」防伪姿态、需在 TS 复制 append 的
+secret-scan/bounded-write/O_APPEND 语义=双实现漂移面）——比较详见 1b-3 worker 报告。
+
+**delete 侧闭合（跨语言写者组合的第一例）**：`ack.reclaim_ack` 的消费删除方 = python
+（reclaim.py `_terminate_pending_state` :938 + 写 pending 前 stale-ack 预清 :1238），1b-3 一并
+迁 `ledger_unlink()`（模块级 `_lref` helper `reclaim.py:98`，writer=`reclaim.py`）；毗邻的
+`reclaim_pending.json` unlink 与 `atomic_replace` 创建**保持零事件**（uncensused，见下）。
+`ack.host_pid` 无删除方（prune.py `ACK_SIDECAR_EXTS` 明示排除 §6c 协议文件〔`prune.py:45`〕）。
+两 kind 的指令文本写者=目标封闭扫描零命中（§1.1e 1b-3 段）→ **covered** 成立。
+
+**明确不扩表（如实移交）**：`ack/<task>.reclaim_pending.json`（producer 状态文件：reclaim.py
+`atomic_replace` 创建〔:1244 区〕+ 4 处 unlink 消费）仍属 census 桶 ④ uncensused 残差——它是
+python 单方读写、与 node 写点无关，扩表+facade 线程属后续 python 切片，本切片禁凑 scope。
+
+**fail-open 边界的诚实说明（node 侧）**：extension 侧 append 失败（CLI 缺失/timeout/refuse/
+host 先死）**不落 spool**（同 bash 侧：spool 是 python 进程内 fallback）——漏发事件表现为
+verify 的 extra 分歧 → 该 kind 判 `DEGRADED`，绝不假 OK。
+
+**迁移噪音（同 §1.1c 先例，部署时必做）**：1b-3 部署前已存在的 `*.reclaim_ack.json`/
+`*.host_pid.json` 存量文件无事件史，两新 kind 一经注册即被 verify 扫描 → 存量全部报
+extra→DEGRADED 且无自动衰减。**真解 = 部署后重跑 `handoff ledger baseline --project
+handoff-fanout`**（幂等：有事件史的 relpath 全跳过，只为两新 kind 的存量补 `baseline-snapshot`
+事件——这正是 baseline 为「观察者中途扩视野」设计的场景）。
 
 ### 1.2 显式排除（不进 1a 账本，理由记录 — 不是遗漏，是 scope 决策）
 
 | 对象 | 出现位置 | 排除理由 |
 |---|---|---|
 | `*.handoff.code-workspace`（singlepane `ws_file` / worktree `cws`） | `dump.py:641`（`write_text`）/ `spawn.py:498`（`atomic_replace`）/ `spawn.py:313`（`unlink`，`_rollback`） | 这是 VS Code 编辑器读的**载荷文件**，不是 watchdog/闸解析的协议判定 sidecar（AC-1 的「sidecar 变更事件」指协议状态，不指编辑器 payload）。unlink 调用点仍按 §2 规则迁移到 `ledger_unlink()`（facade 统一），但传 `ledger=None`——即「migrate 调用点」与「migrate 语义」分开处理。 |
-| `_recovery/orphans-<ts>.json` | `dump.py:2156`（`write_text`） | **跨项目全局文件**（`handoff_root() / "_recovery"`，不挂在任何单一 `<project>/`），不吻合本账本「每项目一本」的模型；且是操作员触发的诊断快照，非协议状态。留作 uncovered，不建 facade 调用。 |
+| `_recovery/orphans-<ts>.json` | `dump.py:2166`（`write_text`） | **跨项目全局文件**（`handoff_root() / "_recovery"`，不挂在任何单一 `<project>/`），不吻合本账本「每项目一本」的模型；且是操作员触发的诊断快照，非协议状态。留作 uncovered，不建 facade 调用。 |
 
 ## 2. `atomic_replace` temp 路径归一化规则（verify 实况扫描必须遵守）
 
@@ -459,7 +537,9 @@ kind 的既有写者名单与扫描输出零矛盾。COVERED 计数维持 **14/2
 "actual" 侧）在 glob 一个目录寻找某 kind 的候选文件时，必须用正则
 `^\.(?P<name>.+)\.tmp\.\d+\.\d+$` 排除匹配到的条目**——它们是握手窗口内的瞬态产物，从未被
 任何 kind 的「稳态」认领，把它们计入「多出（extra）」是假阳性。`ledger.py` 的 `_scan_actual()`
-落这条规则。
+落这条规则。（**1b-3 注**：node 侧 extension.ts 的原子替换 temp 形状不同——`<name>.tmp-<pid>`
+后缀式——但 `_scan_actual` 只按 `_KIND_FILE` 模板精确路径取样、`_enumerate_tasks` 只按注册
+后缀反解，两处对该形状天然不可见，无需扩正则；如未来改为目录 glob 扫描须同步补排除。）
 
 ## 3. 普查自证（DoD 硬项：宽窄双跑 diff）
 
@@ -517,6 +597,8 @@ covered——见 §1.1；本段是 fix2/fix3 普查方法论的历史推导，�
 不能因为写它的模块「属于 1b」就当作与 1a 无关而略过；不命中（写入目标不是任何已知 kind 的 relpath，
 例如 `.spawn.lock`、`watchdog.lock`、`_watchdog_triggered`、`*.529-suspected`、
 `*.stale-spawn`、`ack.reclaim_ack`/`ack.host_pid`（node）等）才真正可以放心归 1b/不影响。
+（**1b-3 更新**：末两例已不再是「非 kind」——`ack.reclaim_ack`/`ack.host_pid` 经 1b-3 扩表为
+正式 censused kind 且 covered，见 §1.1/§1.1f；本段其余为 fix2 方法论历史推导，保留原文。）
 
 **本次实际核对范围（如实声明，防止过度声称完整性）**：fix2 按上述修正方法**完整核对了**
 `watchdog.py` 全部命中（§1.1a 表，14 处逐条过）、`worktree.py`、`gc_singlepane.py`——这三个是当时
@@ -536,10 +618,13 @@ brief 点名 + 中枢外脑对抗核验 CONFIRMED 的模块。**fix3 补完了�
   `atomic_create`〕哨兵族 + `metrics.jsonl`〔:196-198 `O_APPEND`〕——不触 censused kind；fix2 版
   「除只读 load_manifest/*.done glob 外无写」字面为假，1b-2 fix3 改真、分类零影响）/
   `memory_baseline.py`/`prune.py`（删的是已 UNVERIFIABLE 的 `queue.heartbeat`/
-  `queue.uri`/`529-suspected` 或未censused 的 `ack.worker_reported`）/`reclaim.py`/
+  `queue.uri`/`529-suspected` 或未censused 的 `ack.worker_reported`）/`reclaim.py`
+  （**1b-3 更新**：其 `ack/<task>.reclaim_ack.json` 两处 unlink 随该 kind 扩表已迁
+  `ledger_unlink()` 接 facade，见 §1.1f；`reclaim_pending.json` 读写仍属残差）/
   `safe_commit.py`/`status_board.py`/`succession_authority.py`/`supervisor/ack_inbox.py`/
   `supervisor/supervisor_tick.py`）的写操作全部落在完全不同、22 kind 普查表里从未出现过的
-  sidecar 家族（`ack/<task>.reclaim_*`、`ack/<task>.host_pid.json`、
+  sidecar 家族（`ack/<task>.reclaim_*`、`ack/<task>.host_pid.json`
+  （**此两族的 reclaim_ack/host_pid 成员 1b-3 已扩表为正式 kind**）、
   `ack/<task>.owner_ack.*.json`、`ack/<task>.audit.*`、`ack/<task>.worker_reported`、
   `authority/succession-*.token`、`audit/<task>/<run>/*`、`waves/<wave_id>.manifest.json`
   等），这些落在 `verify()` 的「uncensused kind」fail-safe 里（详见 §1.1b）。
@@ -576,9 +661,9 @@ scope 内（design §6 non-goals：不接其余写者）。
 | 8 | dump.py:1886 | `batches/<batch>/_fanin_blocked` | `batch.fanin_blocked` | 实参 |
 | 9 | dump.py:1989 | `batches/<batch>/<sub>.heartbeat` | `batch.sub.heartbeat` | 实参 |
 | 10 | dump.py:2035 | `batches/<batch>/<sub>.heartbeat` | `batch.sub.heartbeat` | 实参 |
-| 11 | dump.py:2137 | 循环：`ack.spawned`/`ack.submitted`/`ack.queued`/`queue.BLOCKED.md`/`ack.old_ready`/`queue.heartbeat`（按 dict key 逐个归类，非单一 kind） | 各自对应 | 实参（逐项） |
-| 12 | dump.py:2142 | `launched/<task>-*.txt` | `launched` | 实参 |
-| 13 | dump.py:2222 | `queue/<task>.uri` | `queue.uri` | 实参 |
+| 11 | dump.py:2147 | 循环：`ack.spawned`/`ack.submitted`/`ack.queued`/`queue.BLOCKED.md`/`ack.old_ready`/`queue.heartbeat`（按 dict key 逐个归类，非单一 kind） | 各自对应 | 实参（逐项） |
+| 12 | dump.py:2152 | `launched/<task>-*.txt`（**1b-3 P1-1：清单来源 `find_orphans` 的归属改 `_LAUNCHED_NAME_RE` 精确反解**〔dump.py:2084-2089〕，前缀兄弟活任务文件不再入删除清单） | `launched` | 实参 |
+| 13 | dump.py:2232 | `queue/<task>.uri` | `queue.uri` | 实参 |
 | 14 | spawn.py:307 | `queue/<task>.uri` + `queue/<task>.singlepane`（循环） | `queue.uri` / `queue.singlepane` | 实参 |
 | 15 | spawn.py:313 | `*.handoff.code-workspace`（`ws_file`） | （排除，见 §1.2） | `None`（facade 调用点统一，但不记账） |
 | 16 | spawn.py:395 | `ack/<task>.worktree` | `ack.worktree` | 实参 |
@@ -595,8 +680,8 @@ scope 内（design §6 non-goals：不接其余写者）。
 | 4 | dump.py:1270 | `queue/<task>.BLOCKED.md` | **迁 facade**（kind=`queue.BLOCKED.md`） |
 | 5 | dump.py:1318 | `ack/<task>.queued` | **迁 facade**（kind=`ack.queued`） |
 | 6 | dump.py:1868 | `batches/<batch>/_fanin_blocked` | **迁 facade**（kind=`batch.fanin_blocked`） |
-| 7 | dump.py:2156 | `_recovery/orphans-<ts>.json` | **列 uncovered**（§1.2 排除，跨项目全局文件） |
-| 8 | dump.py:2211 | `queue/<task>.BLOCKED.md` | **迁 facade**（kind=`queue.BLOCKED.md`，同 #4） |
+| 7 | dump.py:2166 | `_recovery/orphans-<ts>.json` | **列 uncovered**（§1.2 排除，跨项目全局文件） |
+| 8 | dump.py:2221 | `queue/<task>.BLOCKED.md` | **迁 facade**（kind=`queue.BLOCKED.md`，同 #4） |
 | 9 | dump.py:1255（`touch`） | `queue/<task>.done` | **迁 facade**（`ledger_touch`，kind=`queue.done`） |
 
 ## 6. verify 的 expected 计算来源
@@ -607,7 +692,8 @@ scope 内（design §6 non-goals：不接其余写者）。
    `task == t` 的事件，按 relpath 做 last-write-wins 折叠 → 得到「账本认为」每个 relpath 当前是
    `exists(content_hash=H)` 还是 `deleted`。
 2. **实况扫描**（`_scan_actual`，遵守 §2 temp 路径归一化）对该 task 涉及的目录
-   （`queue/`, `ack/`, `batches/*/`）按 §1.1 已知 relpath 模式枚举，得到「文件系统实况」。
+   （`queue/`, `ack/`, `batches/*/`, `launched/`——launched 侧自 1b-2 fix2 起
+   `_LAUNCHED_NAME_RE` 精确反解归属）按 §1.1 已知 relpath 模式枚举，得到「文件系统实况」。
 3. 按 kind 分组比较：
    - kind 存在任一 uncovered 写者（§1.1 标 UNVERIFIABLE）→ 该 kind 直接判 `UNVERIFIABLE`，列出
      uncovered 写者名单，**不计入分歧统计**。
@@ -660,16 +746,29 @@ live mode-5）的清理指引教操作者/AI `rm` 这两个 relpath，教删指�
 的删除侧盲区（同一缺陷类第三次复发）。两 kind 降回 **UNVERIFIABLE**；对其余 covered kind 的
 删除侧全量补扫零新增命中（§1.1d）。
 
-**诚实覆盖率数字**：普查表登记的 22 个 kind 里，fix2+fix3 后有 **7 个**
+**1b-3 扩表（node 写点接入，见 §1.1f）**：census 表 22 kind → **24 kind**——新登记
+`ack.reclaim_ack` / `ack.host_pid`（§6c reclaim 协议里 VS Code 扩展写的两个 sidecar，此前是
+桶 ④ uncensused 残差）。两 kind 首登记即 **covered**：create/update 侧 = extension.ts 唯二写
+chokepoint 经绝对路径 CLI 接入（`--source vscode-extension`，机器身份白名单第二席）；
+`ack.reclaim_ack` 的 delete 侧 = reclaim.py 两处消费 unlink 同轮迁 `ledger_unlink()`；
+`ack.host_pid` 从不删（prune 排除）；两新形状目标封闭扫描零指令文本写者。跨语言写者组合
+（node create + python delete）为 census 首例。同轮 P1-1 修复 `handle_cleanup_orphan` 的
+launched 前缀 glob 偷删（delete 语义修正，见 §1.1 `launched` 行 + §1.1e followup〔已修〕）。
+
+**诚实覆盖率数字**：fix2+fix3 后有 **7 个**
 （`ack.queued`/`ack.singlepane_busy`/`ack.old_ready`/`batch.manifest`/`batch.fanin_blocked`/
 `batch.sub.done`/`batch.sub.env`）经逐 kind 重扫站得住脚；1b-1 promote 6 个（计 13），1b-2 又
-promote 3 个（计 16），**1b-2 fix1 按 §1.1d 删除侧扫描降回 2 个（`ack.spawned`/
-`queue.singlepane`），COVERED kind 总数现为 14 个**，是**唯一** `handoff ledger verify` 有机会报
+promote 3 个（计 16），1b-2 fix1 按 §1.1d 删除侧扫描降回 2 个（`ack.spawned`/
+`queue.singlepane`）= 14/22；**1b-3 扩表新增 2 个 covered（`ack.reclaim_ack`/`ack.host_pid`），
+COVERED kind 总数现为 16/24**，是**唯一** `handoff ledger verify` 有机会报
 `OK` 的 kind 集合（普通单 task 生命周期通常只会真正触达其中少数几个 breadcrumb sidecar，其余只在
-busy/retro/batch 等特定场景才会出现）——design v3.3 外脑测算「≈7/21」是 1b 前的量级，1b-1 后
-13/22，1b-2 后 16/22，**1b-2 fix1 后精确值为 14/22**（剩余 8 个 UNVERIFIABLE：
-`queue.heartbeat`/`batch.sub.heartbeat`/`queue.done`/`queue.BLOCKED.md`/`batch.sub.blocked`/
-`queue.uri`/`ack.spawned`/`queue.singlepane`）。
+busy/retro/batch/worktree-reclaim 等特定场景才会出现）——design v3.3 外脑测算「≈7/21」是 1b 前
+的量级，1b-1 后 13/22，1b-2 后 16/22，1b-2 fix1 后 14/22，**1b-3 后精确值为 16/24**（剩余
+8 个 UNVERIFIABLE 不变：`queue.heartbeat`/`batch.sub.heartbeat`/`queue.done`/`queue.BLOCKED.md`/
+`batch.sub.blocked`/`queue.uri`/`ack.spawned`/`queue.singlepane`）。worktree worker 场景额外看到
+`ack.host_pid`（activate 必写）/`ack.reclaim_ack`（reclaim 流程时）判 `OK`/`DEGRADED`——1b-3
+部署**前**的存量文件同样报 extra→`DEGRADED`，须部署后重跑 `handoff ledger baseline` 回填
+（§1.1f「迁移噪音」段）。
 
 一次真实 dump/spawn（`handoff dump` / `handoff spawn`）产生的 task，`handoff ledger verify` 的
 诚实结果（**1b-2 fix1 后**）= **`ack.queued` / `ack.singlepane_busy`（仅 busy 场景）/
