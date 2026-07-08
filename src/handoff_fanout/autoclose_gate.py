@@ -576,16 +576,57 @@ def reconcile_open_worker_windows(
     return decisions
 
 
+def kill_switch_active(cfg: _config.Config, project: str) -> bool:
+    """🔴 Emergency one-touch REVERSE fail-safe (no config edit): ``.worker-autoclose-off``
+    fleet-wide (``$HANDOFF_HOME/.worker-autoclose-off``) or per-project
+    (``$HANDOFF_HOME/<project>/.worker-autoclose-off``). Present ⇒ auto-close is force-OFF.
+    This OUTRANKS the DEFAULT-ON of ``reconcile_enabled`` (and the driver's ``opt_in_enabled``,
+    which delegates here) — a single touch stops the whole fleet instantly, regardless of any
+    opt-in. SINGLE SOURCE OF TRUTH: the driver delegates to this so the two can never drift."""
+    return (cfg.home / ".worker-autoclose-off").exists() or (
+        cfg.home / project / ".worker-autoclose-off"
+    ).exists()
+
+
 def reconcile_enabled(cfg: _config.Config, project: str) -> bool:
-    """``worker-autoclose-reconcile.enabled`` — DEFAULT-OFF, and DECOUPLED from the signal-path
-    ``worker-autoclose.enabled`` switch (the git-terminal reconciler is a SEPARATE, independently
-    revocable rollout). Any one of: env ``HANDOFF_WORKER_AUTOCLOSE_RECONCILE=1`` / fleet
-    ``$HANDOFF_HOME/worker-autoclose-reconcile.enabled`` / per-project
-    ``$HANDOFF_HOME/<project>/worker-autoclose-reconcile.enabled``."""
+    """``worker-autoclose-reconcile.enabled`` — DEFAULT-ON (owner 2026-07-08 立法「功能开发默认
+    全项目(fleet)生效·实战检验」: ship full-fleet and verify in real-world use; do NOT gate the
+    fleet-wide rollout behind a manual touch / "owner-gated" switch — that was a prior
+    coordinator's conservative mis-attribution, never an owner decision). The git-terminal
+    reconciler is enabled for EVERY project by default; only the ``.worker-autoclose-off``
+    kill-switch (fleet or per-project) force-disables it — that REVERSE fail-safe OUTRANKS
+    DEFAULT-ON (a one-touch emergency stop). The env ``HANDOFF_WORKER_AUTOCLOSE_RECONCILE=1`` and
+    the ``worker-autoclose-reconcile.enabled`` sentinel files are retained as backward-compatible
+    (now-redundant) explicit opt-ins — a project that previously touched one stays enabled — but
+    are no longer REQUIRED."""
+    if kill_switch_active(cfg, project):
+        return False  # 🔴 kill-switch (reverse fail-safe) outranks DEFAULT-ON + any opt-in
     if os.environ.get("HANDOFF_WORKER_AUTOCLOSE_RECONCILE") == "1":
         return True
     if (cfg.home / "worker-autoclose-reconcile.enabled").exists():
         return True
     if (cfg.home / project / "worker-autoclose-reconcile.enabled").exists():
         return True
-    return False
+    return True  # DEFAULT-ON: owner 2026-07-08 立法「默认全项目生效」 (was DEFAULT-OFF)
+
+
+def opt_in_enabled(cfg: _config.Config, project: str) -> bool:
+    """``worker-autoclose.enabled`` — the EXECUTE-layer gate (does ``--execute`` really close
+    windows?) — DEFAULT-ON (owner 2026-07-08 立法「功能开发默认全项目(fleet)生效·实战检验」).
+    The execute capability is available for EVERY project by default; only the
+    ``.worker-autoclose-off`` kill-switch (fleet or per-project) force-disables it — that
+    REVERSE fail-safe OUTRANKS DEFAULT-ON (one-touch emergency stop). The env
+    ``HANDOFF_WORKER_AUTOCLOSE_ENABLED=1`` and the ``worker-autoclose.enabled`` sentinel files
+    are retained as backward-compatible (now-redundant) explicit opt-ins — a project that
+    previously touched one stays enabled — but are no longer REQUIRED. Deliberately DISTINCT
+    from the v4 coordinator-autoclose ``autoclose.enabled`` switch (which stays OFF). SINGLE
+    SOURCE OF TRUTH: the runtime driver's ``opt_in_enabled`` delegates here (no drift)."""
+    if kill_switch_active(cfg, project):
+        return False  # 🔴 kill-switch (reverse fail-safe) outranks DEFAULT-ON + any opt-in
+    if os.environ.get("HANDOFF_WORKER_AUTOCLOSE_ENABLED") == "1":
+        return True
+    if (cfg.home / "worker-autoclose.enabled").exists():
+        return True
+    if (cfg.home / project / "worker-autoclose.enabled").exists():
+        return True
+    return True  # DEFAULT-ON: owner 2026-07-08 立法「默认全项目生效」 (was DEFAULT-OFF)

@@ -17,11 +17,14 @@ DIVISION OF RESPONSIBILITY (do not blur):
     ``coord-close-windows.py --close-wid`` tool (which does the mechanical safe close).
 
 SAFETY GATING (this layer, on top of the predicate gate):
-  • DRY-RUN by default. ``--execute`` only ever takes effect when the dedicated opt-in
-    switch ``worker-autoclose.enabled`` is ON (DEFAULT-OFF; SEPARATE from the v4
-    coordinator-autoclose switch, which stays OFF). Otherwise the run is forced to dry-run.
+  • DRY-RUN by default. ``--execute`` takes effect UNLESS the ``.worker-autoclose-off``
+    kill-switch is present — the execute-layer opt-in ``worker-autoclose.enabled`` is now
+    DEFAULT-ON (owner 2026-07-08 立法「功能默认全项目(fleet)生效·实战检验」; SEPARATE from the v4
+    coordinator-autoclose switch, which stays OFF; env/sentinel opt-ins kept for back-compat but
+    no longer required). Kill-switch present ⇒ the run is force-disabled (below).
   • KILL-SWITCH sentinel (``.worker-autoclose-off``, fleet or per-project): present ⇒ the
-    driver does nothing (not even dry-run) and exits 0.
+    driver does nothing (not even dry-run) and exits 0 — the REVERSE fail-safe that OUTRANKS
+    DEFAULT-ON (a one-touch fleet-wide emergency stop).
   • Every decision (close / refuse + reason / unbindable) is appended to a durable JSONL log.
   • Reversible by construction: dry-run default, opt-in switch, kill-switch, durable log,
     and a closed window's session is /resume-recoverable.
@@ -33,10 +36,11 @@ Modes:
                   its OWN already-merged delivery (NO discharge signal needed). Solves the
                   signal path's inertness (the ``audit_discharged`` signal is only ever
                   written by a coordinator hand-running ``handoff audit-discharge``, which
-                  almost never happens). Gated on a SEPARATE, DEFAULT-OFF switch
-                  ``worker-autoclose-reconcile.enabled`` (decoupled from ``worker-autoclose
-                  .enabled``); ``--execute`` still additionally requires ``worker-autoclose
-                  .enabled`` (defense in depth). All judgement is in
+                  almost never happens). Enabled by default (``worker-autoclose-reconcile
+                  .enabled`` is now DEFAULT-ON per owner 2026-07-08 立法; the
+                  ``.worker-autoclose-off`` kill-switch force-disables it); ``--execute`` also
+                  requires the execute-layer ``worker-autoclose.enabled`` (also DEFAULT-ON) —
+                  defense in depth. All judgement is in
                   ``autoclose_gate.reconcile_open_worker_windows`` / ``gate_task_git_terminal``.
 """
 
@@ -45,7 +49,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import os
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -72,29 +75,24 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
-# ─── opt-in switch + kill-switch (DEFAULT-OFF; SEPARATE from v4 coordinator-autoclose) ──
+# ─── opt-in switch + kill-switch (DEFAULT-ON per owner 2026-07-08 立法; delegate to gate SOT) ──
 
 
 def opt_in_enabled(cfg: _config.Config, project: str) -> bool:
-    """``worker-autoclose.enabled`` — DEFAULT-OFF. Any one of: env
-    ``HANDOFF_WORKER_AUTOCLOSE_ENABLED=1`` / fleet ``$HANDOFF_HOME/worker-autoclose.enabled``
-    / per-project ``$HANDOFF_HOME/<project>/worker-autoclose.enabled``. Deliberately
-    DISTINCT from the v4 coordinator-autoclose ``autoclose.enabled`` (which stays OFF)."""
-    if os.environ.get("HANDOFF_WORKER_AUTOCLOSE_ENABLED") == "1":
-        return True
-    if (cfg.home / "worker-autoclose.enabled").exists():
-        return True
-    if (cfg.home / project / "worker-autoclose.enabled").exists():
-        return True
-    return False
+    """``worker-autoclose.enabled`` (the EXECUTE-layer gate) — DEFAULT-ON (owner 2026-07-08
+    立法「功能默认全项目(fleet)生效」). Thin delegate to the SINGLE SOURCE OF TRUTH
+    ``autoclose_gate.opt_in_enabled`` (DEFAULT-ON, kill-switch opt-out, env/sentinel back-compat,
+    distinct from the v4 coordinator-autoclose ``autoclose.enabled``) — the judgement lives in
+    the pure, unit-tested gate; this driver never re-implements it, so the two can never drift."""
+    return _gate.opt_in_enabled(cfg, project)
 
 
 def kill_switch_active(cfg: _config.Config, project: str) -> bool:
-    """Emergency one-touch disable (no config edit): ``.worker-autoclose-off`` fleet-wide
-    or per-project. Present ⇒ the driver does nothing at all."""
-    return (cfg.home / ".worker-autoclose-off").exists() or (
-        cfg.home / project / ".worker-autoclose-off"
-    ).exists()
+    """Emergency one-touch disable (no config edit): ``.worker-autoclose-off`` fleet-wide or
+    per-project. Thin delegate to the SINGLE SOURCE OF TRUTH ``autoclose_gate.kill_switch_active``
+    so the gate's DEFAULT-ON opt-out and this driver's short-circuit read the SAME kill-switch.
+    Present ⇒ the driver does nothing at all — this REVERSE fail-safe outranks DEFAULT-ON."""
+    return _gate.kill_switch_active(cfg, project)
 
 
 # ─── window detection (reuse the audited close tool's winlist + parser) ──────
@@ -327,10 +325,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="janitor: gate EVERY ack/<task>.audit_discharged in the project")
     g.add_argument("--reconcile", action="store_true",
                    help="git-terminal reconciler: gate EVERY OPEN worker window from its own "
-                        "merged delivery (no discharge signal); gated on the SEPARATE "
-                        "DEFAULT-OFF worker-autoclose-reconcile.enabled switch")
+                        "merged delivery (no discharge signal); DEFAULT-ON per owner 2026-07-08 "
+                        "立法, force-disabled by the .worker-autoclose-off kill-switch")
     ap.add_argument("--execute", action="store_true",
-                    help="actually close (only honored when worker-autoclose.enabled is ON)")
+                    help="actually close (honored by default unless the .worker-autoclose-off "
+                         "kill-switch is present)")
     ap.add_argument("--idle-threshold", type=float, default=_gate.DEFAULT_IDLE_THRESHOLD_SEC,
                     help=f"idle floor seconds (default {_gate.DEFAULT_IDLE_THRESHOLD_SEC})")
     args = ap.parse_args(argv)
@@ -342,21 +341,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     requested_execute = args.execute
-    enabled = opt_in_enabled(cfg, args.project)
+    enabled = opt_in_enabled(cfg, args.project)  # execute-layer gate: DEFAULT-ON, kill-switch opt-out
     execute = requested_execute and enabled
     if requested_execute and not enabled:
-        log("⚠️ --execute requested but worker-autoclose.enabled is OFF (DEFAULT-OFF) → "
-            "forcing DRY-RUN. Enable via: touch $HANDOFF_HOME/<project>/worker-autoclose.enabled")
+        # Defense-in-depth: opt_in_enabled is DEFAULT-ON, so this only trips if the execute-layer
+        # kill-switch fired (already short-circuited above) — kept fail-safe. Downgrade to dry-run.
+        log("⚠️ --execute requested but the execute layer is disabled (.worker-autoclose-off "
+            "kill-switch) → forcing DRY-RUN.")
 
     if args.reconcile:
-        # SEPARATE, DEFAULT-OFF switch — decoupled from worker-autoclose.enabled. OFF ⇒ no-op
-        # (not even dry-run), so deploying the hourly --reconcile daemon is inert until the
-        # owner flips this switch. ``execute`` (computed above) still additionally requires
-        # worker-autoclose.enabled — defense in depth.
+        # DEFAULT-ON (owner 2026-07-08 立法「功能默认全项目(fleet)生效」): the hourly --reconcile
+        # daemon runs for EVERY project. The only opt-out is the .worker-autoclose-off kill-switch
+        # (checked above, AND again here via reconcile_enabled → kill_switch_active — defense in
+        # depth). ``execute`` (computed above) still additionally requires the execute-layer opt-in.
         if not _gate.reconcile_enabled(cfg, args.project):
-            log(f"⏭️  --reconcile but worker-autoclose-reconcile.enabled is OFF (DEFAULT-OFF) "
-                f"for {args.project} → no-op. Enable via: "
-                f"touch $HANDOFF_HOME/<project>/worker-autoclose-reconcile.enabled")
+            log(f"⏭️  --reconcile but reconcile is disabled (.worker-autoclose-off kill-switch) "
+                f"for {args.project} → no-op.")
             return 0
         log(f"=== autoclose reconcile | project={args.project} | execute={execute} ===")
         summary = run_reconcile(cfg, args.project, execute=execute, idle_threshold=args.idle_threshold)

@@ -707,33 +707,124 @@ def test_reconcile_gates_each_task_once(world):
     assert len(decisions) == 1
 
 
-# ─── reconcile_enabled (DEFAULT-OFF; decoupled from worker-autoclose.enabled) ─
+# ─── kill_switch_active (src SOT — shared by reconcile_enabled + the driver) ──
 
 
-def test_reconcile_enabled_default_off(world, monkeypatch):
+def test_kill_switch_active_absent(world):
+    assert gate.kill_switch_active(world["cfg"], PROJECT) is False
+
+
+def test_kill_switch_active_fleet(world):
+    (world["home"] / ".worker-autoclose-off").write_text("")
+    assert gate.kill_switch_active(world["cfg"], PROJECT) is True
+
+
+def test_kill_switch_active_per_project(world):
+    (world["home"] / PROJECT / ".worker-autoclose-off").write_text("")
+    assert gate.kill_switch_active(world["cfg"], PROJECT) is True
+
+
+# ─── reconcile_enabled (DEFAULT-ON per owner 2026-07-08 立法; kill-switch opt-out) ─
+
+
+def test_reconcile_enabled_default_on(world, monkeypatch):
+    # owner 2026-07-08 立法「功能默认全项目(fleet)生效」: no switch file needed — ON by default.
     monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_RECONCILE", raising=False)
-    assert gate.reconcile_enabled(world["cfg"], PROJECT) is False
+    assert gate.reconcile_enabled(world["cfg"], PROJECT) is True
 
 
-def test_reconcile_enabled_env(world, monkeypatch):
+def test_reconcile_enabled_env_backcompat(world, monkeypatch):
+    # legacy explicit opt-in still resolves enabled (already-touched projects unaffected).
     monkeypatch.setenv("HANDOFF_WORKER_AUTOCLOSE_RECONCILE", "1")
     assert gate.reconcile_enabled(world["cfg"], PROJECT) is True
 
 
-def test_reconcile_enabled_fleet_sentinel(world, monkeypatch):
+def test_reconcile_enabled_fleet_sentinel_backcompat(world, monkeypatch):
     monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_RECONCILE", raising=False)
     (world["home"] / "worker-autoclose-reconcile.enabled").write_text("")
     assert gate.reconcile_enabled(world["cfg"], PROJECT) is True
 
 
-def test_reconcile_enabled_per_project_sentinel(world, monkeypatch):
+def test_reconcile_enabled_per_project_sentinel_backcompat(world, monkeypatch):
     monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_RECONCILE", raising=False)
     (world["home"] / PROJECT / "worker-autoclose-reconcile.enabled").write_text("")
     assert gate.reconcile_enabled(world["cfg"], PROJECT) is True
 
 
-def test_reconcile_enabled_separate_from_signal_switch(world, monkeypatch):
-    # the signal-path worker-autoclose.enabled switch must NOT enable the reconciler.
+def test_reconcile_enabled_kill_switch_fleet_beats_default_on(world, monkeypatch):
+    # 🔴 kill-switch (fleet) is the REVERSE fail-safe: present ⇒ OFF, outranks DEFAULT-ON.
     monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_RECONCILE", raising=False)
-    (world["home"] / "worker-autoclose.enabled").write_text("")
+    (world["home"] / ".worker-autoclose-off").write_text("")
     assert gate.reconcile_enabled(world["cfg"], PROJECT) is False
+
+
+def test_reconcile_enabled_kill_switch_beats_opt_in_sentinel(world, monkeypatch):
+    # kill-switch outranks even an explicit opt-in sentinel (one-touch emergency stop wins).
+    monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_RECONCILE", raising=False)
+    (world["home"] / "worker-autoclose-reconcile.enabled").write_text("")
+    (world["home"] / ".worker-autoclose-off").write_text("")
+    assert gate.reconcile_enabled(world["cfg"], PROJECT) is False
+
+
+def test_reconcile_enabled_per_project_kill_switch_scoped(world, monkeypatch):
+    # per-project kill-switch stops ONLY that project; a sibling project stays DEFAULT-ON.
+    monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_RECONCILE", raising=False)
+    (world["home"] / PROJECT / ".worker-autoclose-off").write_text("")
+    (world["home"] / "other-proj").mkdir()
+    assert gate.reconcile_enabled(world["cfg"], PROJECT) is False
+    assert gate.reconcile_enabled(world["cfg"], "other-proj") is True
+
+
+# ─── opt_in_enabled (EXECUTE layer; DEFAULT-ON per owner 2026-07-08 立法; kill-switch opt-out) ─
+# The single source of truth the driver's ``opt_in_enabled`` delegates to (the execute-layer
+# gate controlling whether ``--execute`` really closes windows).
+
+
+def test_opt_in_enabled_default_on(world, monkeypatch):
+    monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_ENABLED", raising=False)
+    assert gate.opt_in_enabled(world["cfg"], PROJECT) is True
+
+
+def test_opt_in_enabled_env_backcompat(world, monkeypatch):
+    monkeypatch.setenv("HANDOFF_WORKER_AUTOCLOSE_ENABLED", "1")
+    assert gate.opt_in_enabled(world["cfg"], PROJECT) is True
+
+
+def test_opt_in_enabled_fleet_sentinel_backcompat(world, monkeypatch):
+    monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_ENABLED", raising=False)
+    (world["home"] / "worker-autoclose.enabled").write_text("")
+    assert gate.opt_in_enabled(world["cfg"], PROJECT) is True
+
+
+def test_opt_in_enabled_per_project_sentinel_backcompat(world, monkeypatch):
+    monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_ENABLED", raising=False)
+    (world["home"] / PROJECT / "worker-autoclose.enabled").write_text("")
+    assert gate.opt_in_enabled(world["cfg"], PROJECT) is True
+
+
+def test_opt_in_enabled_separate_from_v4_coordinator_switch(world, monkeypatch):
+    # the v4 coordinator-autoclose ``autoclose.enabled`` switch is unrelated — it does NOT
+    # gate the worker execute layer; DEFAULT-ON stands regardless of it.
+    monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_ENABLED", raising=False)
+    (world["home"] / "autoclose.enabled").write_text("")
+    assert gate.opt_in_enabled(world["cfg"], PROJECT) is True
+
+
+def test_opt_in_enabled_kill_switch_fleet_beats_default_on(world, monkeypatch):
+    # 🔴 execute-layer kill-switch (fleet): force-OFF outranks DEFAULT-ON.
+    monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_ENABLED", raising=False)
+    (world["home"] / ".worker-autoclose-off").write_text("")
+    assert gate.opt_in_enabled(world["cfg"], PROJECT) is False
+
+
+def test_opt_in_enabled_kill_switch_per_project_beats_default_on(world, monkeypatch):
+    monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_ENABLED", raising=False)
+    (world["home"] / PROJECT / ".worker-autoclose-off").write_text("")
+    assert gate.opt_in_enabled(world["cfg"], PROJECT) is False
+
+
+def test_opt_in_enabled_kill_switch_beats_opt_in_sentinel(world, monkeypatch):
+    monkeypatch.delenv("HANDOFF_WORKER_AUTOCLOSE_ENABLED", raising=False)
+    (world["home"] / "worker-autoclose.enabled").write_text("")
+    (world["home"] / ".worker-autoclose-off").write_text("")
+    assert gate.opt_in_enabled(world["cfg"], PROJECT) is False

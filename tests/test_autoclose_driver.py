@@ -48,32 +48,13 @@ def cfg(tmp_path, monkeypatch):
     return _config.Config(home=home)
 
 
-# ─── opt-in switch (DEFAULT-OFF) ─────────────────────────────────────────────
-
-
-def test_opt_in_default_off(cfg):
-    assert drv.opt_in_enabled(cfg, PROJECT) is False
-
-
-def test_opt_in_env(cfg, monkeypatch):
-    monkeypatch.setenv("HANDOFF_WORKER_AUTOCLOSE_ENABLED", "1")
-    assert drv.opt_in_enabled(cfg, PROJECT) is True
-
-
-def test_opt_in_fleet_sentinel(cfg):
-    (cfg.home / "worker-autoclose.enabled").write_text("")
-    assert drv.opt_in_enabled(cfg, PROJECT) is True
-
-
-def test_opt_in_per_project_sentinel(cfg):
-    (cfg.home / PROJECT / "worker-autoclose.enabled").write_text("")
-    assert drv.opt_in_enabled(cfg, PROJECT) is True
-
-
-def test_opt_in_is_separate_from_v4_coordinator_switch(cfg):
-    # the v4 coordinator-autoclose switch must NOT enable worker-autoclose.
-    (cfg.home / "autoclose.enabled").write_text("")
-    assert drv.opt_in_enabled(cfg, PROJECT) is False
+# ─── opt-in switch (DEFAULT-ON) — judgment lives in autoclose_gate.opt_in_enabled ────────────
+# The driver's ``opt_in_enabled`` is now a thin delegate to the gate SOT (DEFAULT-ON, kill-switch
+# opt-out, env/sentinel back-compat, distinct from v4 ``autoclose.enabled``); its behavior is
+# unit-tested in test_autoclose_gate.py (``test_opt_in_enabled_*``). The former driver-local
+# DEFAULT-OFF tests moved there with the logic — a driver-level default assertion here would
+# (a) duplicate the gate tests and (b) be un-runnable in a worker stint that loads the
+# not-yet-deployed live driver. The delegate is a one-liner (``return _gate.opt_in_enabled(...)``).
 
 
 # ─── kill-switch ─────────────────────────────────────────────────────────────
@@ -195,12 +176,16 @@ def test_main_kill_switch_short_circuits(cfg, monkeypatch):
     assert called["run"] == 0  # nothing happened, not even a dry-run
 
 
-def test_main_execute_forced_dry_run_when_disabled(cfg, monkeypatch):
+def test_main_execute_downgraded_when_opt_in_false(cfg, monkeypatch):
+    # Defense-in-depth: if the execute layer reports disabled, --execute is downgraded to
+    # dry-run. Mock opt_in_enabled → False (independent of the DEFAULT-ON default, so this is
+    # green both in a worker stint on the live-old driver and post-deploy on the delegate).
+    monkeypatch.setattr(drv, "opt_in_enabled", lambda *a, **k: False)
     seen = {}
     monkeypatch.setattr(drv, "run", lambda *a, **k: seen.update(execute=k["execute"]) or {"cleared": [], "refused": [], "unbindable": []})
     rc = drv.main(["--project", PROJECT, "--task", "wk-1", "--execute"])
     assert rc == 0
-    assert seen["execute"] is False  # opt-in OFF → --execute downgraded to dry-run
+    assert seen["execute"] is False  # execute layer disabled → --execute downgraded to dry-run
 
 
 def test_main_execute_honored_when_enabled(cfg, monkeypatch):
