@@ -12,15 +12,16 @@ auto-close on discharge + janitor backlog sweep).
 
 | Piece | What | Location |
 |---|---|---|
+| **A′** attribution writer | `post-merge` hook → `handoff record-merge` → `ack/<task>.merged.jsonl`: WHICH task's branch the coordinator merged, read from the reflog (the only place the branch NAME survives a fast-forward). Required by the git-terminal path — see predicate 6 | `src/handoff_fanout/merge_linkage.py` (git, editable) + `install/git-hooks/post-merge` (symlinked into the repo by `install.sh`) |
 | **A** signal writer | `handoff audit-discharge` → writes the strong, git-corroborated `ack/<task>.audit_discharged` (forgeable only by the same-UID worker — see "single-user authorization residual" below) | `src/handoff_fanout/codex_audit.py` (git, editable) |
-| **gate** | the 5-predicate fail-safe safety gate (pure, unit-tested) | `src/handoff_fanout/autoclose_gate.py` (git, editable) |
+| **gate** | the fail-safe safety gate (pure, unit-tested): 5 predicates on the signal path, +1 (merge attribution) on the git-terminal path | `src/handoff_fanout/autoclose_gate.py` (git, editable) |
 | **B** close-by-WID | `coord-close-windows.py --close-wid` (AI-title + §6(a) TOCTOU root-fix) + §6(b) stats fix | `~/.claude-handoff/supervisor-monitor/coord-close-windows.py` (non-git, deploy-audited) |
 | **C** driver/sweep | `autoclose-audited-workers.py` (thin glue: gate → bind WID → invoke the close tool) — modes `--task` / `--sweep` (signal path) + `--reconcile` (git-terminal path) | `~/.claude-handoff/supervisor-monitor/autoclose-audited-workers.py` (non-git, deploy-audited) |
-| **C′** git-terminal reconciler | `gate_task_git_terminal` + `reconcile_open_worker_windows` (signal-free: seed the gate from the OPEN worker window's own merged delivery) | `src/handoff_fanout/autoclose_gate.py` (git, editable) |
+| **C′** git-terminal reconciler | `gate_task_git_terminal` + `reconcile_open_worker_windows` (signal-free: seed the gate from the OPEN worker window's own merged delivery, and require predicate 6 to prove the merge was THIS task's) | `src/handoff_fanout/autoclose_gate.py` (git, editable) |
 | **D** opt-in switch | `worker-autoclose.enabled` (DEFAULT-OFF, signal+reconcile execute) + `worker-autoclose-reconcile.enabled` (DEFAULT-OFF, reconcile mode) + kill-switch | sentinel files under `$HANDOFF_HOME` (see below) |
 | **E** janitor scheduler | launchd plist DESIGN-ONLY → routed to dx (red-line #4) | this doc §E |
 
-## The 5-predicate safety gate (a window auto-closes ⟺ ALL hold)
+## The safety gate (a window auto-closes ⟺ ALL hold)
 
 Implemented in `autoclose_gate.gate_task`. See its module docstring for the authoritative list.
 
@@ -101,15 +102,38 @@ to this project's worker (non-coordinator, non-empty task id) it runs `gate_task
 collects only the `close_ok` decisions (each annotated with `.task` for WID binding). The driver
 (`--reconcile`) does the winlist + close I/O; the gate carries all judgement.
 
-### Why this is SAFE — "merged to origin/main" is the strongest possible terminal proof
+### Why this is SAFE — "merged" + "merged AS THIS TASK"
 
-The only thing the git-terminal path drops versus the signal path is the coordinator's **explicit
-GREEN assertion**. It replaces it with the strictly stronger terminal fact: **the pinned commit is a
-real ancestor of `origin/<int>` (= already merged).** On `main`, a merge requires a GREEN pre-push
-`audit-check` (red-line #3) and a worker **cannot self-merge** — so "merged to origin/main" *implies*
-"a coordinator audited it GREEN and merged it". All 5 fail-safe predicates still apply:
-worker-not-coordinator, pinned-bound + merged + live-HEAD == pinned + clean, idle + settled, and any
-exception ⇒ DON'T close.
+The git-terminal path drops the coordinator's **explicit GREEN assertion** and reconstructs it from
+two facts, both needed:
+
+1. **The pinned commit is a real ancestor of `origin/<int>` (= merged).** On `main` a merge requires
+   a GREEN pre-push `audit-check` (red-line #3) and a worker **cannot self-merge**.
+2. **The coordinator merged THIS task's own branch, at this pinned tip** (predicate 6, attribution).
+
+🔴 Fact 1 alone is NOT enough, and the gap is not theoretical — it is codex [R1] against p84 Leg-1,
+reproduced. Being on `main` proves **SOME** task's merge was audited, never **THIS** task's. Worker B
+can point `handoff/B` at task A's un-merged `CA` after A recorded it; the coordinator reviews **B**
+and merges `handoff/B`; A's window then satisfies every predicate above and closes although nobody
+ever audited it as A. The same thing happens with **no misbehaviour at all** when B is merely
+*stacked* on A — merging B carries `CA` to `main`.
+
+That question cannot be answered from the commit graph: with both refs at `CA`, merging either
+produces an identical history, and a fast-forward merge leaves no merge commit to inspect. It is
+answered from the branch **name** the coordinator's own merge wrote to the reflog, which the
+`post-merge` hook persists to `ack/<task>.merged.jsonl` (`handoff record-merge` → `merge_linkage`).
+The gate reads that ledger, never the reflog, and additionally requires the recorded merge to still
+be live on the integration branch — an **abandoned** merge (merged locally, `reset` away, never
+pushed) must vouch for nothing.
+
+All fail-safe predicates apply: worker-not-coordinator, pinned-bound + merged + live-HEAD ==
+pinned + clean, idle + settled, **attributed**, and any exception ⇒ DON'T close.
+
+🔴 **The cost, stated plainly.** A merge that leaves no attribution — the hook not installed, a merge
+made from another clone, `git merge FETCH_HEAD`/a bare SHA (the name is absent from the reflog), or
+**any window merged before this ledger existed** — refuses `merge-attribution-unproven` and waits for
+a manual close. There is no back-fill, and there cannot be: reconstructing attribution after the fact
+would mean trusting the very graph that provably cannot answer it.
 
 🔴 **Abandoned work is correctly REFUSED.** A worker whose pinned commit is **not** an ancestor of the
 integration head (never merged) → `not-merged` refusal. A worktree that drifted off the pinned commit

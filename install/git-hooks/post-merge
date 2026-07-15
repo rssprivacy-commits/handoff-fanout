@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
-# post-merge — delivery-audit gate, WARN-ONLY companion to the pre-push gate
-# (gemini ruling: do NOT block local merges — the physical gate is on publish
-# (pre-push) and deploy (post-commit); this hook only closes the awareness gap of
-# the「合了没推已 editable-live」window on the main checkout).
+# post-merge — TWO jobs on the protected branch, both non-obstructing:
 #
-# On the protected branch (main), after a merge brings in a range with no matching
-# audit evidence: print a loud warning and write $HANDOFF_HOME/<project>/audits/
-# .audit_pending (via `handoff audit-check --pending-marker-on-fail`; a later
-# passing check clears the marker). ALWAYS exits 0 by contract.
+#   1. MERGE ATTRIBUTION (`handoff record-merge`) — records WHICH task's branch this merge
+#      just landed. The auto-close gate REQUIRES it: "the task's pinned commit is on main"
+#      proves only that SOME task's merge passed the pre-push dual-brain gate, never that
+#      THIS task's did (codex [R1] vs p84 Leg-1). The distinguishing fact is the branch NAME
+#      the coordinator named, which lives ONLY in the reflog — the commit graph is identical
+#      whether `handoff/A` or `handoff/B` was merged when both point at the same commit, and
+#      a fast-forward merge leaves no merge commit at all. This hook is the one place that
+#      sees that name at the instant it exists, so attribution is captured here and persisted;
+#      the gate reads the ledger, never the reflog. No record ⇒ the window simply stays open.
+#
+#   2. DELIVERY-AUDIT WARNING, WARN-ONLY companion to the pre-push gate (gemini ruling: do
+#      NOT block local merges — the physical gate is on publish (pre-push) and deploy
+#      (post-commit); this hook only closes the awareness gap of the「合了没推已 editable-live」
+#      window on the main checkout). After a merge brings in a range with no matching audit
+#      evidence: print a loud warning and write $HANDOFF_HOME/<project>/audits/.audit_pending
+#      (via `handoff audit-check --pending-marker-on-fail`; a later passing check clears it).
+#
+# ALWAYS exits 0 by contract — a post-merge hook must never obstruct a merge that already
+# happened. Every failure here degrades to "not recorded / not warned", never to a blocked
+# coordinator.
 set -u
 
 branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" || exit 0
@@ -19,10 +32,16 @@ head="$(git rev-parse HEAD 2>/dev/null)" || exit 0
 repo="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 HBIN="${HANDOFF_BIN:-handoff}"
 if ! command -v "$HBIN" >/dev/null 2>&1; then
-    echo "⚠️⚠️ handoff post-merge audit gate: '$HBIN' CLI 不可用，无法校验合并区间的审计 evidence（推 main 时 pre-push 闸仍会拦）。" >&2
+    echo "⚠️⚠️ handoff post-merge hook: '$HBIN' CLI 不可用 → ①本次合并的任务归属未记账（该 worker 窗不会自动关，须人工关）②合并区间的审计 evidence 未校验（推 main 时 pre-push 闸仍会拦）。" >&2
     exit 0
 fi
 
+# ① merge attribution — runs BEFORE audit-check so it reads the reflog as close to the merge
+#    as possible. `|| true`: attributing nothing is the NORMAL outcome for every merge that is
+#    not a worker delivery (`merge origin/main`, …) and must never obstruct the coordinator.
+"$HBIN" record-merge --repo "$repo" || true
+
+# ② delivery-audit warning (warn-only)
 if ! "$HBIN" audit-check --repo "$repo" --range "$base..$head" --pending-marker-on-fail; then
     cat >&2 <<EOF
 

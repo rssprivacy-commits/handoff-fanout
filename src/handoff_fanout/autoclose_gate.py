@@ -60,6 +60,7 @@ from typing import TypeGuard
 
 from handoff_fanout import codex_audit
 from handoff_fanout import config as _config
+from handoff_fanout import merge_linkage as _merge_linkage
 from handoff_fanout import reclaim as _reclaim
 from handoff_fanout import worktree as _worktree
 
@@ -248,6 +249,9 @@ def _corroborate_local_git_terminal(
     ⇒ REFUSE (NEVER fall back to the shared base — the FORGE D root). The shared local checks
     then run with ``expected_nonce=None`` (no signal nonce to cross-check); ``merge_sha ==
     pinned`` is tautological on this path but still enforced by the shared helper.
+
+    Proving the merge was THIS task's is a SEPARATE predicate that runs last — see
+    ``gate_task_git_terminal``.
     """
     pinned, _src = _reclaim._pinned_sha(cfg, project, task)
     if not _is_sha(pinned):
@@ -263,10 +267,25 @@ def _corroborate_local_git_terminal(
 # ─── predicate 2 (git half) + 4: ancestry + live-head drift + dirty ──────────
 
 
-def _corroborate_git(cfg: _config.Config, project: str, task: str, local: _LocalOK) -> GateDecision:
+def _corroborate_git(
+    cfg: _config.Config,
+    project: str,
+    task: str,
+    local: _LocalOK,
+    *,
+    require_attribution: bool = False,
+) -> GateDecision:
     """The NETWORK half: in-section fetch + non-trivial ancestry + the live-worktree
     drift / dirty cross-checks (mirror reclaim ``_evaluate_merged``). Returns the final
-    ``close_ok`` decision or a FAIL-SAFE refusal."""
+    ``close_ok`` decision or a FAIL-SAFE refusal.
+
+    ``require_attribution`` adds predicate 6 (merge attribution — see ``gate_task_git_terminal``).
+    It defaults to False so the SIGNAL path is byte-unchanged: an ``audit_discharged`` signal is
+    per-task and coordinator-asserted, so it already carries the attribution the git-terminal path
+    must reconstruct. The check lives here because this is where ``repo`` and the freshly fetched
+    integration head are already resolved — and it runs LAST, after ``not-merged``, so a
+    bound-but-unmerged window keeps reporting the accurate "just waiting for the coordinator".
+    """
     ack = cfg.ack_dir(project)
     merge_sha, base_sha = local.merge_sha, local.base_sha
 
@@ -343,6 +362,16 @@ def _corroborate_git(cfg: _config.Config, project: str, task: str, local: _Local
                 "worktree-gone-no-reclaim-proof",
                 "worktree removed but no ack/<task>.reclaim_done — can't confirm terminal (fail-safe)",
             )
+
+    # predicate 6 (git-terminal path only): prove the merge that put merge_sha on the integration
+    # branch was THIS task's — the graph cannot say (see gate_task_git_terminal). LAST, so that
+    # every refusal above keeps its own, more specific reason.
+    if require_attribution:
+        attribution = _merge_linkage.verify_attribution(
+            cfg, project, task, merge_sha, repo=repo, int_head=canon
+        )
+        if not attribution.ok:
+            return _refuse(attribution.reason, attribution.detail)
 
     return GateDecision(
         close_ok=True,
@@ -501,22 +530,46 @@ def gate_task_git_terminal(
 ) -> GateDecision:
     """Run the full fail-safe gate WITHOUT a discharge signal — the git-terminal path.
 
-    Identical skeleton + identical safety to ``gate_task`` (cheapest-first + ultimate
-    try/except fail-safe), EXCEPT the local half is ``_corroborate_local_git_terminal``
-    (derive ``merge_sha`` from this task's pinned delivery record instead of reading
-    ``ack/<task>.audit_discharged``). The idle probe (``_evaluate_idle``) and the network
-    git corroboration (``_corroborate_git``) are reused UNCHANGED — so the SAME 5 fail-safe
-    predicates apply: worker-not-coordinator, pinned-bound-and-merged (= a real ancestor of
-    ``origin/<int>``, which on main implies a GREEN pre-push audit-check — red-line #3),
-    not-in-flight, not-dirty, and any exception ⇒ DON'T close. Abandoned work (a pinned
-    commit that is NOT an ancestor of the integration head) is REFUSED ``not-merged``.
+    Same skeleton as ``gate_task`` (cheapest-first + ultimate try/except fail-safe), EXCEPT the
+    local half is ``_corroborate_local_git_terminal`` (derive ``merge_sha`` from this task's pinned
+    delivery record instead of reading ``ack/<task>.audit_discharged``), and ``_corroborate_git``
+    additionally enforces predicate 6 (below). The idle probe (``_evaluate_idle``) is reused
+    unchanged. So the 5 shared fail-safe predicates apply — worker-not-coordinator,
+    pinned-bound-and-merged (= a real ancestor of ``origin/<int>``), not-in-flight, not-dirty, and
+    any exception ⇒ DON'T close — PLUS attribution. Abandoned work (a pinned commit that is NOT an
+    ancestor of the integration head) is REFUSED ``not-merged``.
 
     This exists because the discharge signal is only ever written by a coordinator manually
     running ``handoff audit-discharge`` — which almost never happens, so the signal-driven
     auto-close is INERT in practice. Seeding the gate from the open worker window's own
-    already-merged delivery makes auto-close actually self-trigger, with NO loss of safety
-    (it merely replaces the coordinator's explicit GREEN assertion with the strictly stronger
-    terminal fact "this commit is already on origin/main").
+    already-merged delivery makes auto-close actually self-trigger.
+
+    🔴 predicate 6 — MERGE ATTRIBUTION (codex [R1] vs p84 Leg-1; added by p84 fix1)
+    ---------------------------------------------------------------------------
+    "pinned is an ancestor of ``origin/<int>``" proves a merge passed the GREEN pre-push
+    audit-check — but only that **SOME** task's did, never that **THIS** task's did. Worker B
+    can point ``handoff/B`` at task A's un-merged ``CA`` *after* A legitimately recorded it; the
+    coordinator then reviews **B's** task context and merges ``handoff/B``; task A's every other
+    predicate still holds and A closes having never been audited as A. The same happens with no
+    misbehaviour at all whenever B is simply *stacked* on A: merging B carries ``CA`` to main.
+
+    That question CANNOT be answered from the commit graph: with both refs at ``CA``,
+    ``git merge handoff/A`` and ``git merge handoff/B`` produce identical graphs, and a
+    fast-forward merge leaves no merge commit to inspect at all. It is answered instead from the
+    branch NAME the coordinator's own merge wrote to the reflog, which ``post-merge`` persists
+    into a per-task ledger (``merge_linkage``). No ledger record ⇒ REFUSE — a MISSED close, the
+    safe direction, and the outcome for every window merged before the ledger existed.
+
+    It runs LAST, after ``_corroborate_git``, deliberately: a bound-but-not-yet-merged window
+    must keep reporting ``not-merged`` (the accurate "just waiting for the coordinator" state)
+    rather than an attribution refusal that reads like a fault. It also asks ONLY about the
+    coordinator's past action, never about the present shape of any branch — so it does NOT
+    re-litigate a written record (the p84 trap: a close-time reachability re-check would let B's
+    later branch move retroactively void A's legitimate record and hang A's window forever).
+
+    The SIGNAL path (``gate_task``) deliberately does NOT get this predicate: an
+    ``audit_discharged`` signal is per-task and coordinator-asserted, so it already carries the
+    attribution this path must reconstruct. That path's behavior is byte-unchanged.
     """
     if now_epoch is None:
         now_epoch = time.time()
@@ -529,7 +582,7 @@ def gate_task_git_terminal(
         idle_refusal = _evaluate_idle(cfg, project, task, idle_threshold_sec, now_epoch, projects_root)
         if idle_refusal is not None:
             return idle_refusal
-        return _corroborate_git(cfg, project, task, local)
+        return _corroborate_git(cfg, project, task, local, require_attribution=True)
     except Exception as e:  # ultimate fail-safe (predicate 5)
         return _refuse("gate-exception", f"unexpected gate error: {type(e).__name__}: {e}")
 

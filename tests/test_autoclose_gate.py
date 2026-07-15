@@ -101,6 +101,11 @@ def world(tmp_path, monkeypatch):
     # this task's OWN recorded closing commit (reclaim._pinned_sha source): pinned == C1.
     # The gate binds merge_sha to THIS (FORGE D fix), not the shared spawn base.
     _write_pinned(ack, TASK, c1)
+    # the post-merge attribution: the coordinator merged THIS task's branch at C1 (p84 fix1 /
+    # codex [R1]). Without it the git-terminal path refuses — "C1 is on main" alone proves only
+    # that SOME task's merge was audited. This synthetic origin has no real merge to read a reflog
+    # from, so the record the hook would have written is supplied directly.
+    _write_attribution(ack, TASK, merged_tip=c1, int_head=c1)
     # a settled, long-idle transcript (assistant_turn).
     _write_transcript(projects_root, wt, kind="assistant_turn", ts=ISO)
 
@@ -132,6 +137,28 @@ def _write_pinned(ack: Path, task: str, sha: str):
     binds ``merge_sha`` to (``ack/<task>.old_ready`` ``commit_hash``). Distinct from the
     shared spawn base: it is THIS task's delivery, not "any commit between base and main"."""
     (ack / f"{task}.old_ready").write_text(json.dumps({"task": task, "commit_hash": sha}))
+
+
+def _write_attribution(ack: Path, task: str, *, merged_tip: str, int_head: str):
+    """The record the ``post-merge`` hook writes: the coordinator merged THIS task's CANONICAL
+    branch, landing ``merged_tip``, leaving the integration branch at ``int_head``. It is what the
+    git-terminal path uses to tell "MY task's merge was audited" from "SOME task's merge was"
+    (codex [R1]) — a distinction the commit graph cannot make, since merging either of two branches
+    that point at the same commit yields an identical history."""
+    (ack / f"{task}.merged.jsonl").write_text(
+        json.dumps(
+            {
+                "task": task,
+                "branch": f"handoff/{task}",
+                "merged_tip": merged_tip,
+                "integration_branch": "main",
+                "integration_head": int_head,
+                "merged_at": ISO,
+                "recorded_by": "post-merge-hook",
+            }
+        )
+        + "\n"
+    )
 
 
 def _write_transcript(projects_root: Path, wt: Path, *, kind: str, ts: str):
@@ -541,6 +568,44 @@ def test_git_terminal_closes_without_any_signal(world):
     d = _gate_gt(world)
     assert d.close_ok is True, f"git-terminal must close without a signal, got {d.reason}: {d.detail}"
     assert d.evidence["merge_sha"] == world["c1"]
+
+
+# ─── merge attribution (predicate 6 — codex [R1]) ────────────────────────────
+
+
+def test_git_terminal_without_attribution_refused(world):
+    """🔴 predicate 6. "pinned is on origin/main" proves only that SOME task's merge passed the
+    pre-push dual-brain gate. Strip the attribution and the git-terminal path must REFUSE, even
+    though every other predicate here is perfectly happy — that gap is exactly how another task's
+    merge used to close this window (codex [R1] vs p84 Leg-1).
+    """
+    (world["ack"] / f"{TASK}.merged.jsonl").unlink()
+    d = _gate_gt(world)
+    assert d.close_ok is False
+    assert d.reason == "merge-attribution-unproven", f"{d.reason}: {d.detail}"
+
+
+def test_git_terminal_attribution_for_another_task_does_not_carry(world):
+    """The attribution must be THIS task's own branch. A record of the coordinator merging some
+    other task's branch — the very thing that carried this commit to main — proves nothing here."""
+    _write_attribution(world["ack"], TASK, merged_tip=world["c1"], int_head=world["c1"])
+    path = world["ack"] / f"{TASK}.merged.jsonl"
+    rec = json.loads(path.read_text())
+    rec["branch"] = "handoff/some-other-task"  # the merge really happened — just not for us
+    path.write_text(json.dumps(rec) + "\n")
+
+    d = _gate_gt(world)
+    assert d.close_ok is False
+    assert d.reason == "merge-attribution-unproven", f"{d.reason}: {d.detail}"
+
+
+def test_signal_path_needs_no_attribution(world):
+    """The SIGNAL path is deliberately exempt: an ``audit_discharged`` signal is per-task and
+    coordinator-asserted, so it already carries the attribution the git-terminal path has to
+    reconstruct. This pins that fix1 did not change signal-path behavior."""
+    (world["ack"] / f"{TASK}.merged.jsonl").unlink()
+    d = _gate(world)
+    assert d.close_ok is True, f"signal path must be unaffected, got {d.reason}: {d.detail}"
 
 
 # ─── pinned (the merge_sha source) fail-safes ────────────────────────────────
