@@ -88,6 +88,56 @@ def derive_singlepane_focus(home: str | os.PathLike[str], project: str, task: st
     return p if os.path.isfile(p) else None
 
 
+def _derive_worktree_focus(cfg: _config.Config, project: str, task: str) -> str | None:
+    """wrong-desktop (2026-07-15 / sw-wrongdesktop-p84): derive a WORKTREE coordinator's OWN
+    ``.handoff.code-workspace`` from ``(project, task)`` — the worktree twin of
+    :func:`derive_singlepane_focus`.
+
+    The engine writes a coordinator's workspace in ONE of TWO layouts, but the task→workspace
+    derivation only ever knew the singlepane one::
+
+        singlepane: <home>/<proj>/singlepane/<task>.handoff.code-workspace   ← derive_singlepane_focus
+        worktree:   <worktrees_root>/<task>/.handoff.code-workspace          ← THIS (was missing)
+
+    So a WORKTREE coordinator could only ever be anchored by Tier-1 (``<cwd>/.handoff.code-workspace``)
+    — i.e. its anchor was purely cwd-derived and one ``cd`` away from being lost forever, with no
+    fallback tier able to rebuild it (Tier-2/Tier-3 both dead-ended on the singlepane path that a
+    worktree coordinator never has). Reproduced hermetically: a worktree coordinator dispatching from
+    the shared repo root misses even WHEN it self-reports its own task (repro case C) — the erp
+    ``dump:anchor-unresolved | isolation=worktree`` shape.
+
+    Uses ``worktree.worktrees_root`` (NOT a hand-built ``<home>/<proj>/worktrees``) so a
+    ``cfg.worktrees_root`` override resolves correctly. Returns the path only when it EXISTS as a
+    regular file; the caller still re-validates through :func:`validate_spawner_focus` (single security
+    boundary — derivation never bypasses the gate). NEVER raises (fail-open)."""
+    if not project or not task:
+        return None
+    from handoff_fanout import worktree as _worktree
+
+    try:
+        p = os.path.join(str(_worktree.worktree_path(cfg, project, task)), ".handoff.code-workspace")
+    except Exception:
+        # Can't determine where this project's worktrees live → no candidate (same fail-open
+        # guarantee as the rest of the module; the caller falls through to None).
+        return None
+    return p if os.path.isfile(p) else None
+
+
+def derive_task_focus(
+    cfg: _config.Config, home: str | os.PathLike[str], project: str, task: str
+) -> str | None:
+    """Derive a coordinator's OWN workspace from its self-reported ``(project, task)``, trying BOTH
+    layouts the engine writes — singlepane first, then worktree.
+
+    STRICTLY ADDITIVE (wrong-desktop 2026-07-15): the singlepane probe runs FIRST and unchanged, so
+    every dispatch that resolved before resolves to the SAME path (zero behavior delta); the worktree
+    probe only runs where the derivation previously returned ``None`` (a miss → omitted
+    ``SPAWNER_FOCUS`` → static-map fallback → wrong desktop). Ordering also keeps the legacy winner on
+    the pathological both-layouts-exist case rather than silently re-pointing an established anchor.
+    NEVER raises."""
+    return derive_singlepane_focus(home, project, task) or _derive_worktree_focus(cfg, project, task)
+
+
 # ── mp-locate-return Part A / 去程 (2026-06-14 / sw-coord-p22 AUDITED-SPEC §1): self-report the
 # spawner's OWN workspace PATH (NOT a desktop number) and emit it as ``SPAWNER_FOCUS=<PATH>`` so the
 # watchdog code-router runs the EXISTING one-step ``focus-jump`` (``code <workspace>`` reactivates the
@@ -232,6 +282,114 @@ def _derive_self_from_session(cwd: str | os.PathLike[str]) -> tuple[str, str] | 
     return None
 
 
+# ── wrong-desktop 故障线 2 (2026-07-15 / sw-wrongdesktop-p84) — the SILENT mis-anchor ────────────
+# Failure line 1 (no anchor) is at least COUNTABLE (``spawn-anchor-miss.log``). Failure line 2 is not:
+# the derivation "succeeds" on a workspace that EXISTS as a file but that NO LIVE WINDOW has open, so
+# ``code <SPAWNER_FOCUS>`` opens a BRAND-NEW window on the current Space instead of sliding to the
+# spawner's — the worker lands on the wrong desktop with NOTHING logged (resolution "succeeded").
+#
+# Root shape: the engine DERIVES the coordinator's workspace from (project, task) instead of the
+# coordinator REPORTING the workspace it actually opened, so any drift between the two — a window
+# opened out-of-tree by ``dx-spawn --coordinator`` ($TMPDIR WS_FILE), a session restart, a window the
+# owner closed by hand — resolves REAL-BUT-DEAD. Live-proven on this very worker (sw-wrongdesktop-p84):
+# its own ``.uri`` carries ``SPAWNER_FOCUS=<home>/handoff-fanout/singlepane/sw-coord-p84.handoff.code-workspace``
+# (0 holders) while the p84 window actually holds ``$TMPDIR/dx-coord-sw-coord-p84.handoff.code-workspace``.
+#
+# LOG-ONLY by deliberate choice (see the report's fail-closed assessment): a false "dead" verdict here
+# must never wedge dispatch, so this only makes the event VISIBLE. Never blocks, never raises.
+
+# Kept DISTINCT from MISS_REASON_ANCHOR (no anchor at all): a resolved-but-dead anchor is a different
+# defect and must never be conflated with the Step-1 miss canary.
+MISS_REASON_DEAD_WINDOW = "anchor-dead-window"
+
+
+def _workspace_has_live_window(ws_path: str, *, timeout: float = 3.0) -> bool | None:
+    """``True`` / ``False`` / ``None`` (unknown) — whether a LIVE VS Code window holds ``ws_path``.
+
+    Probe = ``lsof -t -- <ws_path>``: VS Code keeps a read fd open on the ``.handoff.code-workspace``
+    of every window it has open, so "≥1 holder" ⇔ "some window has this workspace open". Verified on
+    live windows (this worker's own workspace + the p84 coordinator's $TMPDIR workspace both report a
+    holder; three known-dead workspaces report none).
+
+    ``lsof -t`` exits 1 with no output when nothing holds the file — that is the informative "dead"
+    answer, NOT an error. Any OTHER failure (lsof absent, timeout, odd rc) → ``None`` = unknown, so an
+    unprobeable host degrades to today's silence rather than to a false accusation. NEVER raises.
+
+    Module-level seam so the suite can neutralize it (conftest autouse) — a per-resolve subprocess
+    would otherwise make every spawn/dump test shell out."""
+    try:
+        import subprocess
+
+        r = subprocess.run(
+            ["lsof", "-t", "--", ws_path],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    if r.returncode == 0:
+        return bool(r.stdout.strip())
+    if r.returncode == 1:
+        return False  # lsof's "no process holds this file" — a real answer, not a failure
+    return None
+
+
+def log_anchor_dead_window(
+    *,
+    home: str | os.PathLike[str],
+    project: str,
+    ws_path: str,
+    tier: str,
+) -> None:
+    """Append ONE JSON line ``{ts, project, ws_path, tier, reason}`` to
+    ``<home>/<project>/spawn-anchor-dead-window.log`` — a RESOLVED anchor whose workspace no live
+    window holds (the jump will silently open a new window on the wrong desktop instead).
+
+    Kept a SEPARATE log from ``spawn-anchor-miss.log`` on purpose: a miss (no anchor) and a
+    mis-anchor (real-but-dead anchor) are different defects with different fixes, and conflating them
+    would corrupt the Step-1 canary that gates the Step-4 fail-closed flip. Same fail-open /
+    non-blocking contract as :func:`log_anchor_miss`."""
+    try:
+        log_dir = os.path.join(str(home), project)
+        os.makedirs(log_dir, exist_ok=True)
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "project": project,
+            "ws_path": ws_path,
+            "tier": tier,
+            "reason": MISS_REASON_DEAD_WINDOW,
+        }
+        with open(
+            os.path.join(log_dir, "spawn-anchor-dead-window.log"), "a", encoding="utf-8"
+        ) as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _observe_resolved(
+    rp: str,
+    *,
+    home: str | os.PathLike[str] | None,
+    project: str | None,
+    tier: str,
+) -> str:
+    """Pass ``rp`` through UNCHANGED, recording it when it anchors a workspace no live window holds.
+
+    Identity function by contract — the resolution result must NOT depend on the probe (a probe that
+    said "dead" still returns the anchor; only the log changes). Needs ``home``/``project`` to place
+    the log; without them it is a pure pass-through. NEVER raises."""
+    if not home or not project:
+        return rp
+    try:
+        if _workspace_has_live_window(rp) is False:
+            log_anchor_dead_window(home=home, project=project, ws_path=rp, tier=tier)
+    except Exception:
+        pass
+    return rp
+
+
 def resolve_spawner_focus_path(
     cwd: str | os.PathLike[str],
     *,
@@ -269,13 +427,13 @@ def resolve_spawner_focus_path(
     if os.path.isfile(cand):
         rp = validate_spawner_focus(cand, cfg=cfg)
         if rp and _tier1_cwd_belongs_to_project(rp, cfg=cfg, project=project):
-            return rp
+            return _observe_resolved(rp, home=home, project=project, tier="tier1-worktree-cwd")
     if home and project and self_task:
-        sidecar_ws = derive_singlepane_focus(home, project, self_task)
+        sidecar_ws = derive_task_focus(cfg, home, project, self_task)
         if sidecar_ws:
             rp = validate_spawner_focus(sidecar_ws, cfg=cfg)
             if rp:
-                return rp
+                return _observe_resolved(rp, home=home, project=project, tier="tier2-self-task")
     # Tier 3 — SESSION IDENTITY (spawn-unification Step 2): neither an explicit anchor, a same-project
     # worktree cwd (Tier-1), nor a ``--self-task`` (Tier-2) resolved — the rf/sf root cause «协调员 dump
     # 一个 worker 却没带中枢身份». Auto-derive the DISPATCHING coordinator's OWN ``(project, task)`` from
@@ -288,11 +446,11 @@ def resolve_spawner_focus_path(
         derived = _derive_self_from_session(cwd)
         if derived:
             coord_project, coord_task = derived
-            sidecar_ws = derive_singlepane_focus(home, coord_project, coord_task)
+            sidecar_ws = derive_task_focus(cfg, home, coord_project, coord_task)
             if sidecar_ws:
                 rp = validate_spawner_focus(sidecar_ws, cfg=cfg)
                 if rp:
-                    return rp
+                    return _observe_resolved(rp, home=home, project=project, tier="tier3-session-id")
     return None
 
 

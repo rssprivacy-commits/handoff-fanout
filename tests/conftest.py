@@ -76,11 +76,17 @@ def neutralize_spawner_self_report(monkeypatch: pytest.MonkeyPatch) -> None:
     runs the real resolver) would scan the machine's real ``~/.claude-handoff`` for the dispatching
     coordinator's identity, breaking hermeticity / determinism. Dedicated Tier-3 tests re-set this seam
     to a controlled ``(project, task)`` (which wins, running after).
+
+    wrong-desktop 故障线 2 (2026-07-15): the resolver's dead-window probe (``_workspace_has_live_window``
+    → an ``lsof`` subprocess per resolve) is pinned to ``None`` (= unknown → never logs) so the suite
+    neither shells out once per spawn/dump test nor lets a tmp workspace's real holder state leak into
+    assertions. Dedicated probe tests re-set this seam (which wins, running after).
     """
     from handoff_fanout import spawner_focus as _sf
 
     monkeypatch.setattr(_sf, "resolve_spawner_focus_path", lambda *a, **k: None)
     monkeypatch.setattr(_sf, "_derive_self_from_session", lambda *a, **k: None)
+    monkeypatch.setattr(_sf, "_workspace_has_live_window", lambda *a, **k: None)
 
 
 @pytest.fixture
