@@ -1159,8 +1159,11 @@ def build_brief(task: Task) -> str:
 
     Always contains, in order: ① the plain-language purpose ② the open-line echo
     instruction ③ the predicted_files HARD operating boundary ④ the §6b worker
-    red-lines ⑤ the worker_reported sentinel line. ``purpose_plain`` is required
-    by the caller (``_parse_identity``) so it is always present here."""
+    red-lines ⑤ the ``handoff worker-report`` delivery line (the ``worker_reported``
+    sentinel + the delivery binding that lets the window auto-close — p84 Leg-1;
+    the bare ``touch`` it replaced still works, see ``worker_report.py``).
+    ``purpose_plain`` is required by the caller (``_parse_identity``) so it is
+    always present here."""
     slug = _project_slug(task.project)
     pf = task.raw.get("predicted_files")
     have_files = isinstance(pf, list) and pf and all(isinstance(x, str) and x.strip() for x in pf)
@@ -1208,8 +1211,11 @@ def build_brief(task: Task) -> str:
         "③ 禁自我 discharge —— GREEN 由中枢零信任复审（亲跑 + 外双脑）后裁决，worker 不得自宣通过。"
     )
     lines.append(
-        f"④ 干完 touch 哨兵后静默等中枢：\n"
-        f"   touch ~/.claude-handoff/{slug}/ack/{task.task_id}.worker_reported"
+        f"④ 干完跑交付报告命令，然后静默等中枢：\n"
+        f"   handoff worker-report --task {task.task_id} --project {slug}\n"
+        f"   它写 ack/{task.task_id}.worker_reported 交付哨兵（同旧的裸 touch），并在证明"
+        f"「本窗 HEAD 确是你自己、尚未合并的交付」后记录交付 commit —— 中枢审完合并推送即自动关窗、"
+        f"无需任何手工仪式。记账被拒（如你只 rebase 同步了主干）不影响交付报告，只是本窗改由中枢人工关。"
     )
     lines.append("")
     lines.append("## 4. 完成定义")

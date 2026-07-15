@@ -167,14 +167,31 @@ coordinator-no-self-edit and enlarge the blast radius) is a **coordinator SOP st
 coordinator audits a worker to GREEN-terminal and merges its branch, it runs the four commands
 below **in order**.
 
-🔴 **Why `record-head` is step 0 (do NOT skip — without it the gate REFUSES every legit close).**
+🔴 **Why the pinned record is step 0 (without it the gate REFUSES every legit close).**
 Predicate 2 is reclaim-parity: it honors `.audit_discharged` only when `merge_sha` **EQUALS the
 task's pinned closing commit** (`reclaim._pinned_sha` = `ack/<task>.old_ready` `commit_hash` >
 `ack/<task>.head.json` `head_sha`), not merely descends from the shared spawn base (that base-only
 lower bound is the FORGE-D hole). If the worker never dumped an `old_ready` (e.g. it only
 `touch`-ed `worker_reported`), **nothing populates the pinned record** → `_pinned_sha` returns
 `None` → the gate fails closed and the window never auto-closes (fail-safe, but the feature is
-INERT). `handoff worktree record-head` is the evidence channel that fills `head.json`.
+INERT).
+
+✅ **p84 Leg-1: step 0 is normally ALREADY DONE by the worker — do not re-run it by reflex.** A
+worker's brief now ends with `handoff worker-report --task <task> --project <project>`
+(`worker_report.py`), which writes the `worker_reported` sentinel **and** fills `head.json` itself,
+behind two record-time gates (the HEAD must not already be on `origin/<int>`, and must not be
+reachable from any other `handoff/*` branch). That was the whole point: a worker is forbidden to
+self-dump (§6b) so it can never produce an `old_ready`, which made the pinned record depend 100%
+on a coordinator remembering this manual step — and one miss hung a window forever
+(`hf-model-actuator`: delivery already on `origin/main`, window hung 9 days, sole gate refusal
+`pinned-unresolvable`). Check for `ack/<task>.head.json` first; run `record-head` only when it is
+absent — i.e. an old brief, a non-worktree session, or a binding the record-time gates refused
+(a refusal is the fail-safe answer and deserves a look, not a reflexive manual override).
+
+🔴 `record-head` is NOT gated (it predates Leg-1 and stays as the coordinator's §6c/fallback
+channel). Recording a HEAD that is already on `origin/<int>` — e.g. a worker that only rebased —
+binds a zero-delivery window to a commit that is *by definition* already merged, and the window
+then closes on the next sweep. Verify what you are pinning before you pin it.
 
 🔴 **Independence (keep the FORGE-D defense intact).** `record-head` reads the **worktree/branch
 HEAD at audit time** — an *independent* capture of the worker's actual delivery. The `merge_sha`
@@ -187,6 +204,8 @@ pinned record. Never set `pinned = merge_sha` from the discharge — that would 
 # 0) record the worker's HONEST closing commit (reads the worktree/branch HEAD → head.json).
 #    Independence: this is captured from the worker's delivery, BEFORE the merge, not from the
 #    coordinator's --merge-sha input.
+#    ⚠️ Normally ALREADY DONE by the worker's own `handoff worker-report` (p84 Leg-1). Skip this
+#    when ack/<task>.head.json exists; this ungated manual channel is the fallback only.
 handoff worktree record-head <task> --project <project>
 
 # 1) merge the worker's branch fast-forward-only → main advances to EXACTLY the worker's tip,

@@ -98,6 +98,13 @@ def main(argv: list[str] | None = None) -> int:
         "checksummed override record — AI sessions cannot run this",
     )
     sub.add_parser(
+        "worker-report",
+        help="Worker delivery report: write the ack/<task>.worker_reported sentinel AND — when the "
+        "record-time gates prove the worktree HEAD is this task's own not-yet-merged delivery — "
+        "bind it as ack/<task>.head.json so the window auto-closes with ZERO coordinator ceremony "
+        "(replaces the manual `handoff worktree record-head` for workers)",
+    )
+    sub.add_parser(
         "worktree",
         help="Inspect / reclaim per-session git worktrees (see `handoff worktree --help`)",
     )
@@ -203,6 +210,10 @@ def main(argv: list[str] | None = None) -> int:
         from handoff_fanout import audit_evidence
 
         return audit_evidence.main_override(rest)
+    if args.subcommand == "worker-report":
+        from handoff_fanout import worker_report
+
+        return worker_report.main(rest)
     if args.subcommand == "worktree":
         from handoff_fanout import worktree
 

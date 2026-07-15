@@ -441,8 +441,11 @@ def test_brief_contains_all_required_sections(tmp_path: Path) -> None:
     assert "禁自派" in brief
     assert "禁写共享 MEMORY.md" in brief
     assert "禁自我 discharge" in brief
-    # ⑤ worker_reported sentinel with the correct slug+task
-    assert "touch ~/.claude-handoff/proj-a/ack/t-x.worker_reported" in brief
+    # ⑤ the delivery-report line: the `handoff worker-report` CLI (p84 Leg-1 — it writes the
+    # worker_reported sentinel AND the delivery binding that lets the window auto-close),
+    # carrying the correct slug+task.
+    assert "handoff worker-report --task t-x --project proj-a" in brief
+    assert "t-x.worker_reported" in brief
     # brief points rendered
     assert "读入口" in brief and "加路由" in brief
 
