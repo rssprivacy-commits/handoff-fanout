@@ -620,6 +620,39 @@ def test_a_no_ff_merge_is_attributed_and_the_window_closes(world):
     assert _close_gate(world, TASK).close_ok is True
 
 
+def test_a_fast_forward_whose_landed_tip_is_itself_a_merge_commit_closes(world):
+    """🔴 REGRESSION (p84 fix3). A worker keeps its branch in sync with ``git merge --no-ff main``
+    (a legitimate, common move), which makes its OWN tip a 2-parent merge commit; the coordinator
+    then FAST-FORWARDS main onto it. Classifying ff-vs-merge-commit by the tip's PARENT COUNT would
+    see 2 parents, read the ff as a merge commit, and return the tip's SECOND parent (the
+    ``origin/main`` the worker pulled in) instead of the tip itself — attribution then mismatches
+    pinned and the window MISSES the close (safe direction, but a real usable-close lost). The
+    reflog SUBJECT (``: Fast-forward``) is the only reliable ff signal, so it is what must decide.
+    """
+    # main advances on a DISJOINT file so the worker's sync-merge is a real (2-parent) merge
+    # commit with no conflict, not a no-op fast-forward.
+    (world["main_repo"] / "adv.txt").write_text("unrelated main advance\n")
+    _git(world["main_repo"], "add", "adv.txt")
+    _git(world["main_repo"], "commit", "-q", "-m", "Cx: unrelated advance on main")
+    adv = _git(world["main_repo"], "rev-parse", "HEAD")
+    _git(world["main_repo"], "push", "--quiet", "origin", "main")
+
+    _commit(world["wt"], "worker work\n", "C1 wk-b delivery")
+    _git(world["wt"], "merge", "--no-ff", "-m", "sync main into handoff/wk-b", "main")
+    ca = _git(world["wt"], "rev-parse", "HEAD")
+    assert _git(world["wt"], "rev-parse", "HEAD^2") == adv  # the tip really IS a 2-parent merge commit
+    assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0  # pins ca (the merge commit)
+
+    _merge_to_origin_main(world, f"handoff/{TASK}", ff=True)  # coordinator FAST-FORWARDS onto ca
+    assert _git(world["main_repo"], "rev-parse", "HEAD") == ca  # ff: main IS the merge-commit tip
+    subject = _git(world["main_repo"], "reflog", "show", "--format=%gs", "refs/heads/main").splitlines()[0]
+    assert subject == f"merge handoff/{TASK}: Fast-forward", subject  # the subject the fix classifies on
+
+    v = _verify_attr(world, TASK, ca)
+    assert v.ok is True, f"{v.reason}: {v.detail}"
+    assert _close_gate(world, TASK).close_ok is True
+
+
 def test_a_worker_merging_inside_its_own_worktree_attributes_nothing(world):
     """🔴 A worker CAN run ``git merge`` in its own worktree, and worktrees share the repo. It must
     never be able to mint its own attribution that way.

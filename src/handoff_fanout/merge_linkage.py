@@ -116,9 +116,12 @@ ATTRIBUTION_OK = "ok"
 
 _GIT_SHA_RE = _codex_audit._GIT_SHA_RE  # 7-40 lowercase hex
 
-# ``merge <ref>: <result>`` — the ONE ref form. An octopus merge (``merge a b: …``) does not match
-# and is therefore refused rather than half-attributed: ``\S+`` cannot span the space before ``b``.
-_MERGE_SUBJECT_RE = re.compile(r"^merge (\S+): ")
+# ``merge <ref>: <result>`` — the ONE ref form. Group 1 is the merged branch; group 2 is the RESULT
+# (``Fast-forward`` vs ``Merge made by …``), which is how a fast-forward is told apart from a merge
+# commit — NEVER the parent count, because a fast-forward can land a tip that is ITSELF a merge
+# commit (see ``_tip_the_merge_landed``). An octopus merge (``merge a b: …``) does not match and is
+# therefore refused rather than half-attributed: ``\S+`` cannot span the space before ``b``.
+_MERGE_SUBJECT_RE = re.compile(r"^merge (\S+): (.*)$")
 
 
 @dataclass
@@ -150,13 +153,22 @@ def _reflog(repo: Path, int_branch: str) -> list[tuple[str, str]] | None:
     return entries
 
 
-def _tip_the_merge_landed(repo: Path, entry_tip: str) -> str | None:
-    """The branch tip a merge brought in, given the value the integration branch took right after.
+def _tip_the_merge_landed(repo: Path, entry_tip: str, *, is_fast_forward: bool) -> str | None:
+    """The branch tip a merge brought in, given the value the integration branch took right after it
+    and whether that merge was a fast-forward (the caller reads this from the reflog SUBJECT —
+    ``: Fast-forward`` vs ``: Merge made by …`` — NEVER from the parent count; see the trap below):
 
-    Two shapes, and the reflog subject has already told the caller this entry IS a merge of a named
-    branch, so there is no guessing:
-      * merge commit → its SECOND parent is the tip that was merged;
-      * fast-forward → no merge commit exists; the integration branch simply BECAME that tip.
+      * fast-forward → git created no merge commit; the integration branch simply BECAME
+        ``entry_tip``, so the landed tip IS ``entry_tip`` — WHATEVER its own parent count;
+      * merge commit → git created a new commit whose SECOND parent is the tip that was merged.
+
+    🔴 The trap this dodges — a fast-forward whose landed tip is ITSELF a merge commit: a worker that
+    ran ``git merge --no-ff main`` on its own branch to stay in sync (legitimate and common) makes
+    its tip a 2-parent merge commit; the coordinator then fast-forwards the integration branch onto
+    it. Classifying by parent count would read those 2 parents as "this entry is a merge commit" and
+    return the tip's SECOND parent (the ``origin/main`` the worker pulled in) instead of the tip —
+    attribution then compares that against pinned, mismatches, and MISSES the close. The subject is
+    the only reliable signal, so it, not the graph, decides here.
     None on any git error ⇒ nothing is attributed (fail-safe).
     """
     rc, out, _err = _worktree._git(["rev-list", "--parents", "-n", "1", entry_tip], repo)
@@ -165,7 +177,12 @@ def _tip_the_merge_landed(repo: Path, entry_tip: str) -> str | None:
     parts = out.split()  # "<commit> <parent1> [<parent2> …]"
     if not parts:
         return None
-    return parts[2] if len(parts) >= 3 else parts[0]
+    if is_fast_forward:
+        return parts[0]  # the branch became entry_tip itself, no matter how many parents it has
+    # a merge commit the coordinator created: the merged tip is its second parent. A "Merge made
+    # by …" subject on a commit with < 2 parents cannot come from a real merge — refuse rather than
+    # guess (fail-safe), the same missed-close-not-wrong-close polarity as everything else here.
+    return parts[2] if len(parts) >= 3 else None
 
 
 def verify_attribution(
@@ -188,7 +205,8 @@ def verify_attribution(
         m = _MERGE_SUBJECT_RE.match(subject)
         if not m or m.group(1) != canonical:
             continue
-        if _tip_the_merge_landed(repo, tip) != pinned:
+        is_ff = m.group(2) == "Fast-forward"  # the reflog's own word — see _tip_the_merge_landed
+        if _tip_the_merge_landed(repo, tip, is_fast_forward=is_ff) != pinned:
             continue  # a merge of this branch, but at some other tip — says nothing about pinned
         # NEWEST such merge wins, so a merge that was abandoned and later legitimately redone is
         # judged on the redo. Scanning only what came after it is also why an older matching entry
