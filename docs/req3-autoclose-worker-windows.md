@@ -12,7 +12,7 @@ auto-close on discharge + janitor backlog sweep).
 
 | Piece | What | Location |
 |---|---|---|
-| **A′** attribution writer | `post-merge` hook → `handoff record-merge` → `ack/<task>.merged.jsonl`: WHICH task's branch the coordinator merged, read from the reflog (the only place the branch NAME survives a fast-forward). Required by the git-terminal path — see predicate 6 | `src/handoff_fanout/merge_linkage.py` (git, editable) + `install/git-hooks/post-merge` (symlinked into the repo by `install.sh`) |
+| **A′** attribution reader | WHICH task's branch the coordinator merged, and whether that merge still stands — read at close time from the integration branch's reflog, the only place the branch NAME survives a fast-forward. **Writes nothing and needs no wiring**: the coordinator's ordinary `git merge` is the whole producer, so this works in every project, not only the one `install.sh` touches. Required by the git-terminal path — see predicate 6 | `src/handoff_fanout/merge_linkage.py` (git, editable) |
 | **A** signal writer | `handoff audit-discharge` → writes the strong, git-corroborated `ack/<task>.audit_discharged` (forgeable only by the same-UID worker — see "single-user authorization residual" below) | `src/handoff_fanout/codex_audit.py` (git, editable) |
 | **gate** | the fail-safe safety gate (pure, unit-tested): 5 predicates on the signal path, +1 (merge attribution) on the git-terminal path | `src/handoff_fanout/autoclose_gate.py` (git, editable) |
 | **B** close-by-WID | `coord-close-windows.py --close-wid` (AI-title + §6(a) TOCTOU root-fix) + §6(b) stats fix | `~/.claude-handoff/supervisor-monitor/coord-close-windows.py` (non-git, deploy-audited) |
@@ -120,20 +120,38 @@ ever audited it as A. The same thing happens with **no misbehaviour at all** whe
 
 That question cannot be answered from the commit graph: with both refs at `CA`, merging either
 produces an identical history, and a fast-forward merge leaves no merge commit to inspect. It is
-answered from the branch **name** the coordinator's own merge wrote to the reflog, which the
-`post-merge` hook persists to `ack/<task>.merged.jsonl` (`handoff record-merge` → `merge_linkage`).
-The gate reads that ledger, never the reflog, and additionally requires the recorded merge to still
-be live on the integration branch — an **abandoned** merge (merged locally, `reset` away, never
-pushed) must vouch for nothing.
+answered from the branch **name** the coordinator's own merge wrote to the **integration branch's
+reflog**, which `merge_linkage.verify_attribution` reads at close time, in
+`workspace_root/<project>` — the clone the coordinator merges in (live evidence: 129/129 real
+merges across 7 projects).
+
+**Why the reflog is read, not copied into a ledger at merge time.** Capturing the name in a
+`post-merge` hook needs `.git/hooks` — per-repo, un-versioned, installed by this repo's
+`install.sh` into **this repo only**, and in `erp-system` the slot is already taken. Census when
+this was written: **0** attribution ledgers across the whole fleet vs **129** `merge
+<prefix>/<task>` reflog entries already on disk. So a hook-fed ledger attributed nothing anywhere,
+while the reflog had already recorded every one of those merges with zero deployment. Reading it
+directly needs no hook, no per-project install, and no ceremony to remember for a new project.
+
+Attribution ALSO requires the merge to still stand. The reflog is the branch's tip over **time**,
+so a merge the coordinator later `reset` away stops vouching (`merge-attribution-abandoned`). This
+matters precisely because most merges are fast-forward (34/40 here): a ff merge creates no merge
+commit, so anchoring liveness on the merge's *result* just re-asks "is pinned on `main`?" — the
+question fact 1 already answered — and an abandoned merge would vouch forever. Not hypothetical:
+this repo's live reflog holds **3** merges that were made and then reset away, whose commits later
+returned to `main` via someone else's merge.
 
 All fail-safe predicates apply: worker-not-coordinator, pinned-bound + merged + live-HEAD ==
 pinned + clean, idle + settled, **attributed**, and any exception ⇒ DON'T close.
 
-🔴 **The cost, stated plainly.** A merge that leaves no attribution — the hook not installed, a merge
-made from another clone, `git merge FETCH_HEAD`/a bare SHA (the name is absent from the reflog), or
-**any window merged before this ledger existed** — refuses `merge-attribution-unproven` and waits for
-a manual close. There is no back-fill, and there cannot be: reconstructing attribution after the fact
-would mean trusting the very graph that provably cannot answer it.
+🔴 **The cost, stated plainly.** A merge the reflog cannot name — `git merge FETCH_HEAD`/a bare SHA
+/a remote-tracking ref, a merge made from another clone, a merge older than `gc.reflogExpire` (90
+days), or a repo with `core.logAllRefUpdates` off — refuses `merge-attribution-unproven` and waits
+for a manual close. So does an integration branch rewound below the pinned commit for any reason
+*other* than abandoning this merge: that is indistinguishable from abandonment, and is read as
+abandonment. There is no back-fill for what the reflog never recorded, and there cannot be:
+reconstructing attribution after the fact would mean trusting the very graph that provably cannot
+answer it.
 
 🔴 **Abandoned work is correctly REFUSED.** A worker whose pinned commit is **not** an ancestor of the
 integration head (never merged) → `not-merged` refusal. A worktree that drifted off the pinned commit

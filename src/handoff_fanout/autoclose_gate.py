@@ -368,7 +368,7 @@ def _corroborate_git(
     # every refusal above keeps its own, more specific reason.
     if require_attribution:
         attribution = _merge_linkage.verify_attribution(
-            cfg, project, task, merge_sha, repo=repo, int_head=canon
+            cfg, task, merge_sha, repo=repo, int_branch=int_branch
         )
         if not attribution.ok:
             return _refuse(attribution.reason, attribution.detail)
@@ -544,8 +544,8 @@ def gate_task_git_terminal(
     auto-close is INERT in practice. Seeding the gate from the open worker window's own
     already-merged delivery makes auto-close actually self-trigger.
 
-    🔴 predicate 6 — MERGE ATTRIBUTION (codex [R1] vs p84 Leg-1; added by p84 fix1)
-    ---------------------------------------------------------------------------
+    🔴 predicate 6 — MERGE ATTRIBUTION (codex [R1] vs p84 Leg-1)
+    ------------------------------------------------------------
     "pinned is an ancestor of ``origin/<int>``" proves a merge passed the GREEN pre-push
     audit-check — but only that **SOME** task's did, never that **THIS** task's did. Worker B
     can point ``handoff/B`` at task A's un-merged ``CA`` *after* A legitimately recorded it; the
@@ -556,16 +556,20 @@ def gate_task_git_terminal(
     That question CANNOT be answered from the commit graph: with both refs at ``CA``,
     ``git merge handoff/A`` and ``git merge handoff/B`` produce identical graphs, and a
     fast-forward merge leaves no merge commit to inspect at all. It is answered instead from the
-    branch NAME the coordinator's own merge wrote to the reflog, which ``post-merge`` persists
-    into a per-task ledger (``merge_linkage``). No ledger record ⇒ REFUSE — a MISSED close, the
-    safe direction, and the outcome for every window merged before the ledger existed.
+    branch NAME the coordinator's own merge wrote to the integration branch's REFLOG, read here at
+    close time (``merge_linkage.verify_attribution``) — no hook, no ledger, no per-project install,
+    which is what lets this work in every project rather than only the one this repo's install.sh
+    touches. No naming entry ⇒ REFUSE — a MISSED close, the safe direction. Attribution ALSO
+    requires that merge to still stand: the reflog is the branch's tip over time, so a merge the
+    coordinator later ``reset`` away stops vouching (``merge-attribution-abandoned``). That is not
+    hypothetical — this repo's own live reflog holds 3 such merges.
 
     It runs LAST, after ``_corroborate_git``, deliberately: a bound-but-not-yet-merged window
     must keep reporting ``not-merged`` (the accurate "just waiting for the coordinator" state)
     rather than an attribution refusal that reads like a fault. It also asks ONLY about the
-    coordinator's past action, never about the present shape of any branch — so it does NOT
-    re-litigate a written record (the p84 trap: a close-time reachability re-check would let B's
-    later branch move retroactively void A's legitimate record and hang A's window forever).
+    coordinator's past actions, never about the present shape of any branch — so a worker moving
+    its own branch can never retroactively void A's attribution (the p84 trap: a close-time
+    reachability re-check would let B's later branch move hang A's window forever).
 
     The SIGNAL path (``gate_task``) deliberately does NOT get this predicate: an
     ``audit_discharged`` signal is per-task and coordinator-asserted, so it already carries the

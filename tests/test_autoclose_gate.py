@@ -54,34 +54,46 @@ def world(tmp_path, monkeypatch):
     projects_root = tmp_path / "transcripts"  # injected ~/.claude/projects stand-in
     projects_root.mkdir()
 
-    # origin repo: C0 (base) then C1 (the worker's merged commit). origin/main = C1.
+    # origin repo: C0 (base) only. C1 is the worker's delivery, put on main by a REAL coordinator
+    # merge below — a synthetic origin that already contains C1 models no merge at all, so nothing
+    # names WHOSE branch brought it (predicate 6 / codex [R1]).
     origin = tmp_path / "origin"
     origin.mkdir()
     _git(origin, "init", "--quiet", "--initial-branch=main")
     _git(origin, "config", "user.email", "t@t.test")
     _git(origin, "config", "user.name", "t")
     _git(origin, "config", "commit.gpgsign", "false")
+    _git(origin, "config", "receive.denyCurrentBranch", "ignore")  # the clone publishes back to it
     (origin / "f.txt").write_text("base\n")
     _git(origin, "add", "f.txt")
     _git(origin, "commit", "-q", "-m", "C0 base")
     c0 = _git(origin, "rev-parse", "HEAD")
-    (origin / "f.txt").write_text("worker work\n")
-    _git(origin, "add", "f.txt")
-    _git(origin, "commit", "-q", "-m", "C1 worker merged")
-    c1 = _git(origin, "rev-parse", "HEAD")
 
-    # workspace = clone of origin (has remote origin + refs/remotes/origin/main = C1).
+    # workspace = clone of origin (has remote origin + refs/remotes/origin/main).
     main_repo = ws_root / PROJECT
     _git(tmp_path, "clone", "--quiet", str(origin), str(main_repo))
     _git(main_repo, "config", "user.email", "t@t.test")
     _git(main_repo, "config", "user.name", "t")
     _git(main_repo, "config", "commit.gpgsign", "false")
 
-    # worker worktree at home/<project>/worktrees/<task>, branch handoff/<task> @ C1.
+    # worker worktree at home/<project>/worktrees/<task>, branch handoff/<task>, forked at C0.
     cfg = _config.Config(home=home, workspace_root=ws_root)
     wt = cfg.home / PROJECT / "worktrees" / TASK
     wt.parent.mkdir(parents=True, exist_ok=True)
-    _git(main_repo, "worktree", "add", "-b", f"handoff/{TASK}", str(wt), c1)
+    _git(main_repo, "worktree", "add", "-b", f"handoff/{TASK}", str(wt), c0)
+
+    # the worker's delivery C1, then what the coordinator does after a GREEN audit: merge THIS
+    # task's branch on its own clone, then publish. That merge is the ONLY thing that names the
+    # branch in main's reflog, which is what predicate 6 reads.
+    _git(wt, "config", "user.email", "t@t.test")
+    _git(wt, "config", "user.name", "t")
+    _git(wt, "config", "commit.gpgsign", "false")
+    (wt / "f.txt").write_text("worker work\n")
+    _git(wt, "add", "f.txt")
+    _git(wt, "commit", "-q", "-m", "C1 worker delivery")
+    c1 = _git(wt, "rev-parse", "HEAD")
+    _git(main_repo, "merge", "--ff-only", f"handoff/{TASK}")  # 34/40 real merges are fast-forward
+    _git(main_repo, "push", "--quiet", "origin", "main")
 
     ack = cfg.ack_dir(PROJECT)
     ack.mkdir(parents=True, exist_ok=True)
@@ -101,11 +113,8 @@ def world(tmp_path, monkeypatch):
     # this task's OWN recorded closing commit (reclaim._pinned_sha source): pinned == C1.
     # The gate binds merge_sha to THIS (FORGE D fix), not the shared spawn base.
     _write_pinned(ack, TASK, c1)
-    # the post-merge attribution: the coordinator merged THIS task's branch at C1 (p84 fix1 /
-    # codex [R1]). Without it the git-terminal path refuses — "C1 is on main" alone proves only
-    # that SOME task's merge was audited. This synthetic origin has no real merge to read a reflog
-    # from, so the record the hook would have written is supplied directly.
-    _write_attribution(ack, TASK, merged_tip=c1, int_head=c1)
+    # (attribution needs nothing written here: the real `git merge handoff/<task>` above already
+    #  named the branch in main's reflog, which is what predicate 6 reads — no hook, no ledger.)
     # a settled, long-idle transcript (assistant_turn).
     _write_transcript(projects_root, wt, kind="assistant_turn", ts=ISO)
 
@@ -139,26 +148,13 @@ def _write_pinned(ack: Path, task: str, sha: str):
     (ack / f"{task}.old_ready").write_text(json.dumps({"task": task, "commit_hash": sha}))
 
 
-def _write_attribution(ack: Path, task: str, *, merged_tip: str, int_head: str):
-    """The record the ``post-merge`` hook writes: the coordinator merged THIS task's CANONICAL
-    branch, landing ``merged_tip``, leaving the integration branch at ``int_head``. It is what the
-    git-terminal path uses to tell "MY task's merge was audited" from "SOME task's merge was"
-    (codex [R1]) — a distinction the commit graph cannot make, since merging either of two branches
-    that point at the same commit yields an identical history."""
-    (ack / f"{task}.merged.jsonl").write_text(
-        json.dumps(
-            {
-                "task": task,
-                "branch": f"handoff/{task}",
-                "merged_tip": merged_tip,
-                "integration_branch": "main",
-                "integration_head": int_head,
-                "merged_at": ISO,
-                "recorded_by": "post-merge-hook",
-            }
-        )
-        + "\n"
-    )
+def _drop_attribution(main_repo: Path):
+    """Erase the record that the coordinator merged this task's branch: main's reflog, which git
+    wrote at merge time and which is the only place the merged branch's NAME survives (a
+    fast-forward leaves no merge commit, so the graph keeps nothing). Truncating it models the real
+    ways attribution goes missing — a merge shape that names no branch, a merge from another clone,
+    or a reflog that has expired — all of which must REFUSE (codex [R1])."""
+    (main_repo / ".git" / "logs" / "refs" / "heads" / "main").write_text("")
 
 
 def _write_transcript(projects_root: Path, wt: Path, *, kind: str, ts: str):
@@ -579,20 +575,23 @@ def test_git_terminal_without_attribution_refused(world):
     though every other predicate here is perfectly happy — that gap is exactly how another task's
     merge used to close this window (codex [R1] vs p84 Leg-1).
     """
-    (world["ack"] / f"{TASK}.merged.jsonl").unlink()
+    _drop_attribution(world["main_repo"])
     d = _gate_gt(world)
     assert d.close_ok is False
     assert d.reason == "merge-attribution-unproven", f"{d.reason}: {d.detail}"
 
 
 def test_git_terminal_attribution_for_another_task_does_not_carry(world):
-    """The attribution must be THIS task's own branch. A record of the coordinator merging some
-    other task's branch — the very thing that carried this commit to main — proves nothing here."""
-    _write_attribution(world["ack"], TASK, merged_tip=world["c1"], int_head=world["c1"])
-    path = world["ack"] / f"{TASK}.merged.jsonl"
-    rec = json.loads(path.read_text())
-    rec["branch"] = "handoff/some-other-task"  # the merge really happened — just not for us
-    path.write_text(json.dumps(rec) + "\n")
+    """The attribution must be THIS task's own branch. The coordinator merging some OTHER branch —
+    the very thing that carried this commit to main — proves nothing here. Rebuilt as a real merge
+    of a real other branch sitting at the same tip: that is codex [R1] exactly, and the two merges
+    leave IDENTICAL commit graphs, so only the name in the reflog can tell them apart."""
+    repo = world["main_repo"]
+    _git(repo, "reset", "--hard", world["c0"])
+    (repo / ".git" / "logs" / "refs" / "heads" / "main").write_text("")  # forget our own merge
+    _git(repo, "branch", "handoff/some-other-task", world["c1"])  # another task, same tip
+    _git(repo, "merge", "--ff-only", "handoff/some-other-task")
+    assert _git(repo, "rev-parse", "HEAD") == world["c1"]  # same graph as merging ours
 
     d = _gate_gt(world)
     assert d.close_ok is False
@@ -602,8 +601,8 @@ def test_git_terminal_attribution_for_another_task_does_not_carry(world):
 def test_signal_path_needs_no_attribution(world):
     """The SIGNAL path is deliberately exempt: an ``audit_discharged`` signal is per-task and
     coordinator-asserted, so it already carries the attribution the git-terminal path has to
-    reconstruct. This pins that fix1 did not change signal-path behavior."""
-    (world["ack"] / f"{TASK}.merged.jsonl").unlink()
+    reconstruct. This pins that the attribution predicate did not change signal-path behavior."""
+    _drop_attribution(world["main_repo"])
     d = _gate(world)
     assert d.close_ok is True, f"signal path must be unaffected, got {d.reason}: {d.detail}"
 

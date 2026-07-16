@@ -98,13 +98,6 @@ def main(argv: list[str] | None = None) -> int:
         "checksummed override record — AI sessions cannot run this",
     )
     sub.add_parser(
-        "record-merge",
-        help="Merge attribution (post-merge hook): record WHICH task's branch this merge landed on "
-        "the integration branch, read from the reflog — the only place the branch NAME survives a "
-        "fast-forward. The auto-close gate REQUIRES it: 'pinned is on main' alone proves some task's "
-        "merge was audited, not this one's (codex [R1])",
-    )
-    sub.add_parser(
         "worker-report",
         help="Worker delivery report: write the ack/<task>.worker_reported sentinel AND — when the "
         "record-time gates prove the worktree HEAD is this task's own not-yet-merged delivery — "
@@ -217,10 +210,6 @@ def main(argv: list[str] | None = None) -> int:
         from handoff_fanout import audit_evidence
 
         return audit_evidence.main_override(rest)
-    if args.subcommand == "record-merge":
-        from handoff_fanout import merge_linkage
-
-        return merge_linkage.main(rest)
     if args.subcommand == "worker-report":
         from handoff_fanout import worker_report
 

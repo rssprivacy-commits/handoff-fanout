@@ -26,7 +26,6 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -67,19 +66,16 @@ def _commit(wt: Path, text: str, msg: str) -> str:
     return _git(wt, "rev-parse", "HEAD")
 
 
-def _merge_to_origin_main(world: dict, branch: str, *, ff: bool = False, attribute: bool = True) -> None:
+def _merge_to_origin_main(world: dict, branch: str, *, ff: bool = False) -> None:
     """What the coordinator does after a GREEN audit: merge the worker's branch on ITS OWN clone,
     then publish. Modelled on this repo's real history (``git reflog`` on the live main repo: 40/40
     worker merges are ``git merge handoff/<task>`` on the workspace clone; 0 via ``FETCH_HEAD``).
 
-    Merging on the clone — not inside ``origin`` — is what makes ``post-merge`` fire, which is the
-    only moment the merged branch's NAME exists (``record_merge`` reads it from the reflog). The
-    earlier fixture merged inside ``origin`` via ``FETCH_HEAD``, which models neither.
-
-    ``attribute=False`` models a merge that left NO attribution (hook absent, a merge from another
-    clone, or a window merged before this ledger existed). ``ff=True`` models the fast-forward shape
-    — live evidence that it is real: ``merge handoff/hf-model-actuator: Fast-forward`` landed
-    ``ccc92ab`` on main with no merge commit at all.
+    Merging on the clone — not inside ``origin`` — is what puts the merged branch's NAME into the
+    integration branch's reflog, which is the ONLY record of which task was merged. Nothing else is
+    done here on purpose: attribution needs no hook, no CLI and no ledger, so a fixture that had to
+    call one would not be modelling the coordinator. ``ff=True`` models the fast-forward shape —
+    live evidence that it is the common one: 34 of this repo's 40 real worker merges.
 
     Pushing is THE non-forgeable half of the design invariant — a worker cannot do it (red-line #3:
     a push to main needs a GREEN pre-push audit-check), which is why "on origin/main" stands in for
@@ -88,35 +84,23 @@ def _merge_to_origin_main(world: dict, branch: str, *, ff: bool = False, attribu
     """
     repo = world["main_repo"]
     _git(repo, "merge", "--ff-only" if ff else "--no-ff", *([] if ff else ["-m", f"merge {branch}"]), branch)
-    if attribute:  # what the post-merge hook does (hook wiring itself is covered separately)
-        v = merge_linkage.record_merge(world["cfg"], repo)
-        assert v.ok, f"the coordinator's merge must attribute: {v.reason} — {v.detail}"
     _git(repo, "push", "--quiet", "origin", "main")
 
 
 def _forge_attribution(world: dict, task: str, tip: str) -> None:
-    """Hand-write an attribution ledger line nobody's merge produced.
+    """Hand-write a reflog line no merge of this task produced.
 
     🔴 This is not a trick to make a test pass — it is the honest residual, executable: workers and
-    the coordinator share one uid and ``$HANDOFF_HOME`` is worker-writable, so a worker CAN forge
-    this, exactly as it can forge ``head.json`` today. Used here to isolate the OTHER gate under
-    test (prove it is load-bearing on its own) and, in ``test_a_forged_attribution_line_is_not_a_
-    privilege_boundary``, to state the limit out loud rather than imply a guarantee that is absent.
+    the coordinator share one uid, so a worker CAN append to ``.git/logs/refs/heads/main``, exactly
+    as it can forge ``head.json`` today. Used in ``test_a_forged_attribution_line_is_not_a_
+    privilege_boundary`` to state the limit out loud rather than imply a guarantee that is absent.
+
+    The forged line copies the shape git itself writes: ``<old> <new> <who> <when>\\t<subject>``.
     """
-    line = json.dumps(
-        {
-            "task": task,
-            "branch": f"handoff/{task}",
-            "merged_tip": tip,
-            "integration_branch": "main",
-            # A forger reads git like anyone else, so it fills in a head that IS live. Writing a
-            # stale one here would make the forgery fail for the wrong reason and overstate the fix.
-            "integration_head": _git(world["main_repo"], "rev-parse", "origin/main"),
-            "recorded_by": "post-merge-hook",  # a lie a worker is free to tell
-        }
-    )
-    with (world["ack"] / f"{task}.merged.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    log = world["main_repo"] / ".git" / "logs" / "refs" / "heads" / "main"
+    old = _git(world["main_repo"], "rev-parse", "main")
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(f"{old} {tip} t <t@t.test> 1700000000 +0000\tmerge handoff/{task}: Fast-forward\n")
 
 
 def _write_transcript(projects_root: Path, wt: Path, ts: str = ISO) -> None:
@@ -138,14 +122,9 @@ def _close_gate(world: dict, task: str):
 
 
 def _verify_attr(world: dict, task: str, pinned: str):
-    """``verify_attribution`` as the gate calls it: against the real repo + the real origin/main."""
+    """``verify_attribution`` as the gate calls it: against the real repo + the real reflog."""
     return merge_linkage.verify_attribution(
-        world["cfg"],
-        PROJECT,
-        task,
-        pinned,
-        repo=world["main_repo"],
-        int_head=_git(world["main_repo"], "rev-parse", "origin/main"),
+        world["cfg"], task, pinned, repo=world["main_repo"], int_branch="main"
     )
 
 
@@ -410,15 +389,20 @@ def test_a_stacked_childs_merge_never_closes_the_parent(world):
     assert d.reason == "merge-attribution-unproven", f"{d.reason}: {d.detail}"
 
 
-def test_a_merge_that_left_no_attribution_never_closes_anything(world):
-    """The hook is absent / the coordinator merged from another clone / the window's merge predates
-    this ledger. Nothing can be reconstructed after the fact (that is the whole point — the graph
-    cannot answer it), so every such window REFUSES and waits for a human. This is the deliberate
-    cost of the fix, and the reason no back-fill exists.
+def test_a_merge_the_reflog_cannot_name_never_closes_anything(world):
+    """The coordinator merged in a shape that names no branch (``FETCH_HEAD``/a bare SHA), or from
+    a clone other than ``workspace_root/<project>``, or so long ago the reflog has expired. Nothing
+    can be reconstructed after the fact (that is the whole point — the graph cannot answer it), so
+    every such window REFUSES and waits for a human. This is the honest residual of the fix.
+
+    Live evidence that it is a residual and not the common case: 129/129 real coordinator merges
+    across 7 projects are ``git merge <prefix>/<task>`` in that clone.
     """
     c1 = _commit(world["wt"], "worker work\n", "C1 wk-b delivery")
     assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0
-    _merge_to_origin_main(world, f"handoff/{TASK}", attribute=False)
+    _git(world["main_repo"], "fetch", "--quiet", ".", f"handoff/{TASK}")
+    _git(world["main_repo"], "merge", "--no-ff", "FETCH_HEAD", "-m", "merged via FETCH_HEAD")
+    _git(world["main_repo"], "push", "--quiet", "origin", "main")
 
     assert _worktree.is_ancestor(world["main_repo"], c1, "origin/main")
     d = _close_gate(world, TASK)
@@ -427,12 +411,12 @@ def test_a_merge_that_left_no_attribution_never_closes_anything(world):
 
 
 def test_a_forged_attribution_line_is_not_a_privilege_boundary(world):
-    """🔴 The honest residual, executable. ``$HANDOFF_HOME`` is worker-writable and worker and
-    coordinator share a uid, so a worker CAN write an attribution line no merge produced — exactly
-    as it can forge ``head.json`` today. This test exists so the limit is STATED, not implied away:
-    what fix1 removes is the FREE ride (codex [R1] needed no forgery at all — the worker did
-    nothing and the coordinator's merge of someone else closed its window). Deliberate sabotage
-    still needs a real privilege boundary (separate uid), which is a separate project.
+    """🔴 The honest residual, executable. Worker and coordinator share a uid, so a worker CAN
+    append a line to ``.git/logs/refs/heads/main`` that no merge produced — exactly as it can forge
+    ``head.json`` today. This test exists so the limit is STATED, not implied away: what attribution
+    removes is the FREE ride (codex [R1] needed no forgery at all — the worker did nothing and the
+    coordinator's merge of someone else closed its window). Deliberate sabotage still needs a real
+    privilege boundary (separate uid), which is a separate project.
     """
     ca = _commit(world["wt_other"], "wk-a work\n", "CA wk-a delivery")
     assert worker_report.main(["--task", OTHER, "--project", PROJECT]) == 0
@@ -600,15 +584,13 @@ def test_record_head_and_worker_report_write_the_same_pinned_channel(world):
     assert (pinned, src) == (c1, "head.json")
 
 
-# ─── ⑧ merge attribution: the record side (post-merge / `handoff record-merge`) ──
+# ─── ⑧ merge attribution: reading WHICH branch the coordinator merged, from the reflog ──
 
 
 def test_a_fast_forward_merge_is_attributed_and_the_window_closes(world):
-    """🔴 The shape that killed the merge-commit approach. A ff merge leaves NO merge commit, so
-    there is no second parent to inspect — and it is not hypothetical: live evidence in this repo is
-    ``merge handoff/hf-model-actuator: Fast-forward``, which landed ``ccc92ab`` on main with no
-    merge commit at all. The reflog names the branch even then, so attribution survives and the
-    zero-ceremony close still works.
+    """🔴 The shape that killed the merge-commit approach, and the shape 85% of this repo's real
+    merges take (34/40 live ``merge handoff/*`` reflog entries). A ff merge leaves NO merge commit,
+    so there is no second parent to inspect — the reflog names the branch even then.
     """
     c1 = _commit(world["wt"], "worker work\n", "C1 wk-b delivery")
     assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0
@@ -616,57 +598,78 @@ def test_a_fast_forward_merge_is_attributed_and_the_window_closes(world):
     _merge_to_origin_main(world, f"handoff/{TASK}", ff=True)
     assert _git(world["main_repo"], "rev-parse", "HEAD") == c1  # ff: main IS the delivery commit
 
-    rec = json.loads((world["ack"] / f"{TASK}.merged.jsonl").read_text().strip())
-    assert (rec["task"], rec["branch"], rec["merged_tip"]) == (TASK, f"handoff/{TASK}", c1)
+    v = _verify_attr(world, TASK, c1)
+    assert v.ok is True, f"{v.reason}: {v.detail}"
     assert _close_gate(world, TASK).close_ok is True
 
 
-def test_a_merge_on_a_non_integration_branch_attributes_nothing(world):
-    """🔴 Load-bearing: worktrees SHARE the repo's hooks, so a worker running ``git merge`` inside
-    its own worktree fires this same hook. Only a merge onto the integration branch may attribute
-    anything — otherwise a worker could mint its own attribution with one ordinary merge.
+def test_a_no_ff_merge_is_attributed_and_the_window_closes(world):
+    """The other real shape (6/40): a merge commit, whose SECOND parent is the tip that was merged.
+    ④ 反向对照 for the ff test — both shapes must close, or the fix has traded mis-closes for
+    blanket missed ones.
+    """
+    c1 = _commit(world["wt"], "worker work\n", "C1 wk-b delivery")
+    assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0
+
+    _merge_to_origin_main(world, f"handoff/{TASK}")  # --no-ff
+    head = _git(world["main_repo"], "rev-parse", "HEAD")
+    assert head != c1 and _git(world["main_repo"], "rev-parse", "HEAD^2") == c1  # a real merge commit
+
+    v = _verify_attr(world, TASK, c1)
+    assert v.ok is True, f"{v.reason}: {v.detail}"
+    assert _close_gate(world, TASK).close_ok is True
+
+
+def test_a_worker_merging_inside_its_own_worktree_attributes_nothing(world):
+    """🔴 A worker CAN run ``git merge`` in its own worktree, and worktrees share the repo. It must
+    never be able to mint its own attribution that way.
+
+    Reading the INTEGRATION BRANCH's reflog (``refs/heads/main``) rather than HEAD's makes this
+    structural rather than guarded: a merge on ``handoff/wk-b`` writes ``handoff/wk-b``'s reflog and
+    leaves main's untouched (verified below by counting), so there is nothing for a check to miss.
     """
     ca = _commit(world["wt_other"], "wk-a work\n", "CA")
+    assert worker_report.main(["--task", OTHER, "--project", PROJECT]) == 0
+    before = _git(world["main_repo"], "reflog", "show", "--format=%H", "refs/heads/main")
+
     _git(world["wt"], "merge", "--no-ff", f"handoff/{OTHER}", "-m", "worker merges A into its own branch")
 
-    v = merge_linkage.record_merge(world["cfg"], world["wt"])
+    assert _git(world["main_repo"], "reflog", "show", "--format=%H", "refs/heads/main") == before
+    v = _verify_attr(world, OTHER, ca)
     assert v.ok is False
-    assert v.reason == "not-on-integration-branch", f"{v.reason}: {v.detail}"
-    assert not (world["ack"] / f"{OTHER}.merged.jsonl").exists()
-    assert not (world["ack"] / f"{TASK}.merged.jsonl").exists()
-    assert ca  # the commit exists; it is the ATTRIBUTION that is refused, not the merge
+    assert v.reason == "merge-attribution-unproven", f"{v.reason}: {v.detail}"
 
 
 def test_merging_a_non_task_branch_attributes_nothing(world):
-    """``merge origin/main`` and friends are not worker deliveries. Refusing is the normal case and
-    must stay silent + harmless (the hook must never obstruct the coordinator)."""
-    _git(world["origin"], "checkout", "--quiet", "-b", "side")
-    (world["origin"] / "f.txt").write_text("upstream\n")
-    _git(world["origin"], "add", "f.txt")
-    _git(world["origin"], "commit", "-q", "-m", "upstream work")
-    _git(world["origin"], "checkout", "--quiet", "main")
-    _git(world["main_repo"], "fetch", "--quiet", "origin", "side:side")
-    _git(world["main_repo"], "merge", "--no-ff", "side", "-m", "sync")
+    """``merge origin/main`` and friends are not worker deliveries — the reflog names them, but
+    never as this task's canonical branch, so they attribute nothing to anybody."""
+    c1 = _commit(world["wt"], "worker work\n", "C1")
+    assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0
+    _git(world["main_repo"], "branch", "release", f"handoff/{TASK}")  # same tip, different NAME
+    _git(world["main_repo"], "merge", "--no-ff", "release", "-m", "ship")
+    _git(world["main_repo"], "push", "--quiet", "origin", "main")
 
-    v = merge_linkage.record_merge(world["cfg"], world["main_repo"])
-    assert v.ok is False
-    assert v.reason == "not-a-task-branch", f"{v.reason}: {v.detail}"
+    assert _worktree.is_ancestor(world["main_repo"], c1, "origin/main")  # the commit IS on main…
+    v = _verify_attr(world, TASK, c1)
+    assert v.ok is False, "a merge of some other branch that happens to carry this commit"
+    assert v.reason == "merge-attribution-unproven", f"{v.reason}: {v.detail}"
 
 
-def test_an_unattributable_merge_shape_records_nothing(world):
+def test_an_unattributable_merge_shape_attributes_nothing(world):
     """``git merge FETCH_HEAD`` loses the branch name — the reflog keeps only a bare SHA
-    (``merge <sha>: …``), which names no task. Refuse (⇒ missed close) rather than guess from the
-    graph, which provably cannot answer it. This is a REAL gap of the fix, not a hypothetical:
-    any merge shape that does not name a ``handoff/*`` branch attributes nothing.
+    (verified: ``merge fc1a881bb3d2…: Merge made by the 'ort' strategy.``), which names no task.
+    Refuse (⇒ missed close) rather than guess from the graph, which provably cannot answer it.
+    This is a REAL residual of the fix, not a hypothetical.
     """
-    _commit(world["wt"], "worker work\n", "C1")
+    c1 = _commit(world["wt"], "worker work\n", "C1")
+    assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0
     _git(world["main_repo"], "fetch", "--quiet", ".", f"handoff/{TASK}")
     _git(world["main_repo"], "merge", "--no-ff", "FETCH_HEAD", "-m", "merged via FETCH_HEAD")
+    _git(world["main_repo"], "push", "--quiet", "origin", "main")
 
-    v = merge_linkage.record_merge(world["cfg"], world["main_repo"])
+    v = _verify_attr(world, TASK, c1)
     assert v.ok is False
-    assert v.reason == "not-a-task-branch", f"{v.reason}: {v.detail}"
-    assert not (world["ack"] / f"{TASK}.merged.jsonl").exists()
+    assert v.reason == "merge-attribution-unproven", f"{v.reason}: {v.detail}"
 
 
 def test_an_octopus_merge_attributes_nothing(world):
@@ -676,26 +679,24 @@ def test_an_octopus_merge_attributes_nothing(world):
         (wt / f"{name}.txt").write_text(f"{name} work\n")  # disjoint files: a real octopus, no conflict
         _git(wt, "add", f"{name}.txt")
         _git(wt, "commit", "-q", "-m", f"C-{name}")
+    cb = _git(world["wt"], "rev-parse", "HEAD")
     _git(world["main_repo"], "merge", "-m", "octopus", f"handoff/{TASK}", f"handoff/{OTHER}")
 
-    v = merge_linkage.record_merge(world["cfg"], world["main_repo"])
+    v = _verify_attr(world, TASK, cb)
     assert v.ok is False
-    assert v.reason == "merge-ref-unattributable", f"{v.reason}: {v.detail}"
-    assert not (world["ack"] / f"{TASK}.merged.jsonl").exists()
-    assert not (world["ack"] / f"{OTHER}.merged.jsonl").exists()
+    assert v.reason == "merge-attribution-unproven", f"{v.reason}: {v.detail}"
 
 
 def test_an_abandoned_merge_vouches_for_nothing(world):
-    """🔴 Reachable with NOBODY misbehaving. The coordinator merges A locally (attributed), finds a
-    problem, ``reset``s it away and never pushes. Later a task stacked on A is reviewed and merged,
-    carrying ``CA`` to main. A's ledger line still says "merged"; "pinned is on main" is now true;
-    without the liveness check A would close on an audit that was explicitly abandoned.
+    """🔴 Reachable with NOBODY misbehaving. The coordinator merges A locally (the reflog names it),
+    finds a problem, ``reset``s it away and never pushes. Later a task stacked on A is reviewed and
+    merged, carrying ``CA`` to main. "A's merge is named" + "pinned is on main" would close A on an
+    audit that was explicitly abandoned — the reflog's SEQUENCE is what says otherwise.
     """
     ca = _commit(world["wt_other"], "wk-a work\n", "CA wk-a delivery")
     assert worker_report.main(["--task", OTHER, "--project", PROJECT]) == 0
-    _git(world["main_repo"], "merge", "--no-ff", f"handoff/{OTHER}", "-m", "merge A")
-    assert merge_linkage.record_merge(world["cfg"], world["main_repo"]).ok  # attributed…
-    _git(world["main_repo"], "reset", "--hard", "HEAD~1")  # …then abandoned, never pushed
+    _git(world["main_repo"], "merge", "--no-ff", f"handoff/{OTHER}", "-m", "merge A")  # named…
+    _git(world["main_repo"], "reset", "--hard", world["c0"])  # …then abandoned, never pushed
 
     # B is stacked on A and IS reviewed + merged, which carries CA onto main.
     _git(world["wt"], "reset", "--hard", ca)
@@ -708,15 +709,54 @@ def test_an_abandoned_merge_vouches_for_nothing(world):
     assert d.reason == "merge-attribution-abandoned", f"{d.reason}: {d.detail}"
 
 
-def test_attribution_matches_the_canonical_branch_never_a_live_one(world):
-    """The ledger is keyed on ``worktree.branch_name`` — the canonical name — so a record written
-    for some other branch that merely mentions this task can never satisfy it."""
-    c1 = _commit(world["wt"], "worker work\n", "C1")
-    assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0
-    with (world["ack"] / f"{TASK}.merged.jsonl").open("w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"task": TASK, "branch": f"feature/{TASK}", "merged_tip": c1}) + "\n")
+def test_an_abandoned_fast_forward_merge_vouches_for_nothing(world):
+    """🔴 RED-A regression. The SAME abandonment as above, in the shape 85% of this repo's real
+    merges actually take. A ff merge creates no merge commit, so a liveness check anchored on the
+    merge's RESULT asks only "is pinned on main?" — the question the gate already answered — and the
+    abandoned merge keeps vouching. Nobody misbehaves. Only the reflog's sequence records the reset.
+    """
+    ca = _commit(world["wt_other"], "wk-a work\n", "CA wk-a delivery")
+    assert worker_report.main(["--task", OTHER, "--project", PROJECT]) == 0
+    _git(world["main_repo"], "merge", "--ff-only", f"handoff/{OTHER}")
+    assert _git(world["main_repo"], "rev-parse", "HEAD") == ca  # ff: main IS CA, no merge commit
+    _git(world["main_repo"], "reset", "--hard", world["c0"])  # abandoned, never pushed
 
-    v = _verify_attr(world, TASK, c1)
+    # B is stacked on A and IS reviewed + merged (ff again), which carries CA onto main.
+    _git(world["wt"], "reset", "--hard", ca)
+    _commit(world["wt"], "b on top\n", "CB stacked on CA")
+    _merge_to_origin_main(world, f"handoff/{TASK}", ff=True)
+
+    assert _worktree.is_ancestor(world["main_repo"], ca, "origin/main")  # pinned IS on main…
+    d = _close_gate(world, OTHER)
+    assert d.close_ok is False, "an abandoned ff merge must not vouch for a close"
+    assert d.reason == "merge-attribution-abandoned", f"{d.reason}: {d.detail}"
+
+
+def test_a_merge_redone_after_being_abandoned_is_live_again(world):
+    """④ 反向对照 for liveness: the coordinator abandons A's merge, re-audits, and merges it again.
+    Judging on the NEWEST naming entry means the rewind sits BEFORE it and is not scanned — so a
+    redone merge closes normally. Without this, "abandoned" would be a one-way trapdoor.
+    """
+    _commit(world["wt_other"], "wk-a work\n", "CA wk-a delivery")
+    assert worker_report.main(["--task", OTHER, "--project", PROJECT]) == 0
+    _git(world["main_repo"], "merge", "--ff-only", f"handoff/{OTHER}")
+    _git(world["main_repo"], "reset", "--hard", world["c0"])  # abandoned…
+    _merge_to_origin_main(world, f"handoff/{OTHER}", ff=True)  # …re-audited and merged again
+
+    d = _close_gate(world, OTHER)
+    assert d.close_ok is True, f"{d.reason}: {d.detail}"
+
+
+def test_attribution_matches_the_canonical_branch_never_a_live_one(world):
+    """Matching is on ``worktree.branch_name`` — the canonical name — so a merge of some OTHER
+    branch sitting at the same tip can never satisfy it. This is codex [R1] itself: B points its
+    branch at A's commit and the coordinator merges B."""
+    ca = _commit(world["wt_other"], "wk-a work\n", "CA wk-a delivery")
+    assert worker_report.main(["--task", OTHER, "--project", PROJECT]) == 0
+    _git(world["wt"], "reset", "--hard", ca)  # B borrows A's un-merged commit
+    _merge_to_origin_main(world, f"handoff/{TASK}")  # the coordinator reviews and merges B only
+
+    v = _verify_attr(world, OTHER, ca)
     assert v.ok is False
     assert v.reason == "merge-attribution-unproven", f"{v.reason}: {v.detail}"
 
@@ -728,138 +768,73 @@ def test_attribution_at_a_different_tip_does_not_carry(world):
     _merge_to_origin_main(world, f"handoff/{TASK}")
     c2 = _commit(world["wt"], "second, never reviewed\n", "C2")
 
-    v = _verify_attr(world, TASK, c2)
+    assert _verify_attr(world, TASK, c1).ok is True  # the reviewed tip stands…
+    v = _verify_attr(world, TASK, c2)  # …the later one borrows nothing from it
     assert v.ok is False
     assert v.reason == "merge-attribution-unproven", f"{v.reason}: {v.detail}"
-    assert _verify_attr(world, TASK, c1).ok is True
 
 
-def test_a_corrupt_ledger_line_never_fails_open(world):
-    """Garbage in the ledger proves nothing; it must not crash the gate, and it must not pass."""
+def test_a_garbled_reflog_never_fails_open(world):
+    """Garbage in the reflog proves nothing; it must not crash the gate, and it must not pass.
+    (Lines that do not start with a SHA are skipped, so a truncated/garbled log degrades to "no
+    entry" = refuse, never to an exception or a pass.)"""
     c1 = _commit(world["wt"], "worker work\n", "C1")
-    with (world["ack"] / f"{TASK}.merged.jsonl").open("w", encoding="utf-8") as fh:
-        fh.write("{not json at all\n[]\n")
+    assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0
+    _merge_to_origin_main(world, f"handoff/{TASK}", ff=True)
+    assert _verify_attr(world, TASK, c1).ok is True  # …proven, until the log is mangled
 
+    log = world["main_repo"] / ".git" / "logs" / "refs" / "heads" / "main"
+    log.write_text("{not a reflog at all\n\nzzzz not a sha\n")
     v = _verify_attr(world, TASK, c1)
     assert v.ok is False
     assert v.reason == "merge-attribution-unproven", f"{v.reason}: {v.detail}"
 
 
-def test_a_reflog_intent_that_did_not_land_is_refused(world, monkeypatch):
-    """The reflog states an INTENT; prove the tip actually LANDED before recording "merged".
-
-    Honest note on reachability: via the hook this cannot trigger — every git operation that moves
-    the integration branch also rewrites HEAD's reflog, so "reflog says merge X" and "X is not on
-    HEAD" cannot coexist there (verified by hand: ``reset --hard`` leaves ``reset: moving to …``).
-    It is kept because ``handoff record-merge`` is a PUBLIC CLI runnable at any moment and the
-    reflog is an ordinary file — and because a forged ledger line that outlives its merge is exactly
-    what turns a missed close into a wrong one. Only the reflog READ is stubbed; git's ancestry
-    answer stays real.
-    """
-    _commit(world["wt_other"], "wk-a work\n", "CA")  # never merged anywhere
-    monkeypatch.setattr(
-        merge_linkage, "_merged_branch_from_reflog", lambda repo: f"handoff/{OTHER}"
+def test_a_missing_integration_branch_is_refused_not_crashed(world):
+    """``reflog show`` on a branch that does not resolve exits non-zero — refuse, never raise.
+    (An EMPTY reflog is a different, benign case: rc=0 + no entries ⇒ nothing proven ⇒ refuse.)"""
+    c1 = _commit(world["wt"], "worker work\n", "C1")
+    v = merge_linkage.verify_attribution(
+        world["cfg"], TASK, c1, repo=world["main_repo"], int_branch="no-such-branch"
     )
-
-    v = merge_linkage.record_merge(world["cfg"], world["main_repo"])
     assert v.ok is False
-    assert v.reason == "tip-not-merged", f"{v.reason}: {v.detail}"
-    assert not (world["ack"] / f"{OTHER}.merged.jsonl").exists()
+    assert v.reason == "reflog-unreadable", f"{v.reason}: {v.detail}"
 
 
-def test_the_cli_is_wired_and_never_obstructs_a_merge(world):
-    """``handoff record-merge`` must dispatch, and must exit 0 on every attribution outcome — the
-    post-merge hook's contract is to never fail a merge that already happened."""
-    from handoff_fanout import cli
-
-    _commit(world["wt"], "worker work\n", "C1")
-    _git(world["main_repo"], "merge", "--no-ff", f"handoff/{TASK}", "-m", "merge B")
-    assert cli.main(["record-merge", "--repo", str(world["main_repo"])]) == 0
-    assert (world["ack"] / f"{TASK}.merged.jsonl").is_file()
-
-    # a merge that attributes nothing: still exit 0, still no ledger
-    assert cli.main(["record-merge", "--repo", str(world["wt_other"])]) == 0
-    assert not (world["ack"] / f"{OTHER}.merged.jsonl").exists()
+# ─── ⑨ 🔴 RED-B: the whole point — attribution must need NO per-project wiring ──
 
 
-# ─── ⑨ the wiring that actually produces a ledger in production: the real hook ──
+def test_attribution_needs_no_hook_at_all(world):
+    """🔴 RED-B regression, and the acceptance line: ``.git/hooks`` is per-repo, un-versioned, and
+    installed by this repo's install.sh into THIS repo only. Live census while writing this: 0
+    attribution ledgers across the whole fleet vs 129 ``merge <prefix>/<task>`` reflog entries
+    already on disk across 7 projects — i.e. a hook-fed ledger attributed nothing anywhere, while
+    the reflog had already recorded every one of those merges with no deployment at all.
 
-
-def test_the_shipped_post_merge_hook_attributes_a_real_merge(world, monkeypatch, tmp_path):
-    """🔴 Everything above hands the ledger to the gate directly; in production exactly ONE thing
-    writes it — ``install/git-hooks/post-merge``, fired by git. This installs THAT file (not a
-    copy of its logic), lets a real ``git merge`` fire it, and requires the window to close. If the
-    hook is ever unwired, every worker window silently stops auto-closing, and only this test says so.
-
-    ``HANDOFF_BIN`` points at a shim running THIS tree's CLI: the machine's live ``handoff`` is an
-    editable install of the MAIN repo, so without it the hook would test the wrong source.
+    So this asserts the repo has NO hooks whatsoever, has the coordinator merge exactly as it does
+    in the other 17 projects, and requires the window to close. If attribution ever regains a
+    per-project write step, this test says so.
     """
-    repo_root = Path(__file__).resolve().parents[1]
-    hook_src = repo_root / "install" / "git-hooks" / "post-merge"
-    assert hook_src.is_file(), hook_src
-
-    shim = tmp_path / "handoff-shim"
-    shim.write_text(
-        f'#!/usr/bin/env bash\nexec {sys.executable} -m handoff_fanout.cli "$@"\n'
-    )
-    shim.chmod(0o755)
-    monkeypatch.setenv("HANDOFF_BIN", str(shim))
-    monkeypatch.setenv("PYTHONPATH", str(repo_root / "src"))
-
     hooks_dir = Path(_git(world["main_repo"], "rev-parse", "--absolute-git-dir")) / "hooks"
-    hooks_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(hook_src, hooks_dir / "post-merge")
-    (hooks_dir / "post-merge").chmod(0o755)
+    for h in hooks_dir.glob("*"):
+        h.unlink()
+    assert not [h for h in hooks_dir.glob("*") if not h.name.endswith(".sample")]
 
-    c1 = _commit(world["wt"], "worker work\n", "C1 wk-b delivery")
+    _commit(world["wt"], "worker work\n", "C1 wk-b delivery")
     assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0
+    _merge_to_origin_main(world, f"handoff/{TASK}", ff=True)  # a plain `git merge`, nothing else
 
-    # the coordinator's merge — git fires post-merge, which must write the ledger by itself
-    _git(world["main_repo"], "merge", "--no-ff", f"handoff/{TASK}", "-m", "coordinator merge")
-    ledger = world["ack"] / f"{TASK}.merged.jsonl"
-    assert ledger.is_file(), "the shipped post-merge hook did not write the attribution ledger"
-    rec = json.loads(ledger.read_text().strip())
-    assert (rec["task"], rec["branch"], rec["merged_tip"]) == (TASK, f"handoff/{TASK}", c1)
-
-    _git(world["main_repo"], "push", "--quiet", "origin", "main")
-    assert _close_gate(world, TASK).close_ok is True
+    assert not list(world["ack"].glob("*.merged.jsonl")), "no ledger is written by anyone"
+    d = _close_gate(world, TASK)
+    assert d.close_ok is True, f"attribution must not depend on a hook: {d.reason} — {d.detail}"
 
 
-def test_the_shipped_hook_never_obstructs_a_merge_it_cannot_attribute(world, monkeypatch, tmp_path):
-    """The hook's contract is to never fail a merge that already happened. With the CLI missing
-    entirely, a merge must still succeed — it just attributes nothing (⇒ the window stays open)."""
-    repo_root = Path(__file__).resolve().parents[1]
-    hooks_dir = Path(_git(world["main_repo"], "rev-parse", "--absolute-git-dir")) / "hooks"
-    hooks_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(repo_root / "install" / "git-hooks" / "post-merge", hooks_dir / "post-merge")
-    (hooks_dir / "post-merge").chmod(0o755)
-    monkeypatch.setenv("HANDOFF_BIN", str(tmp_path / "does-not-exist"))
-
+def test_attribution_survives_a_custom_merge_message(world):
+    """The coordinator writes its own ``-m`` message (live: ``merge: 自动关窗默认全项目生效 …``).
+    The reflog subject is git's own and is NOT the commit message, so the name survives."""
     _commit(world["wt"], "worker work\n", "C1")
-    _git(world["main_repo"], "merge", "--no-ff", f"handoff/{TASK}", "-m", "merge")  # must not raise
+    assert worker_report.main(["--task", TASK, "--project", PROJECT]) == 0
+    _git(world["main_repo"], "merge", "--no-ff", f"handoff/{TASK}", "-m", "merge: 中枢自拟的信息")
+    _git(world["main_repo"], "push", "--quiet", "origin", "main")
 
-    assert not (world["ack"] / f"{TASK}.merged.jsonl").exists()
-
-
-def test_record_merge_fail_safes(world, monkeypatch, tmp_path):
-    """The refusal family for malformed/unusable input. Each must REFUSE (⇒ nothing recorded ⇒ the
-    window stays open), never raise and never fall through. These exist because a polarity slip in
-    any one of them fails OPEN — the exact class of bug that bit 闸 A's ancestry probe (leg1 #3).
-    """
-    # not a git repo at all
-    v = merge_linkage.record_merge(world["cfg"], tmp_path / "nope")
-    assert (v.ok, v.reason) == (False, "not-a-git-repo"), v
-
-    # the reflog names a task branch that does not resolve (deleted right after the merge)
-    monkeypatch.setattr(merge_linkage, "_merged_branch_from_reflog", lambda repo: "handoff/gone")
-    _git(world["main_repo"], "merge", "--no-ff", f"handoff/{TASK}", "-m", "m")  # be ON main, merged
-    v = merge_linkage.record_merge(world["cfg"], world["main_repo"])
-    assert (v.ok, v.reason) == (False, "tip-unresolvable"), v
-
-    # the reflog names something that is not a kebab-case slug (never trust the reflog's text:
-    # it is parsed BEFORE it is ever handed to git — cf. `_SLUG_RE` ahead of `rev-parse`)
-    monkeypatch.setattr(merge_linkage, "_merged_branch_from_reflog", lambda repo: "handoff/Bad_Name")
-    v = merge_linkage.record_merge(world["cfg"], world["main_repo"])
-    assert (v.ok, v.reason) == (False, "task-slug-malformed"), v
-
-    assert not list(world["ack"].glob("*.merged.jsonl"))  # nothing was recorded by any of them
+    assert _close_gate(world, TASK).close_ok is True
