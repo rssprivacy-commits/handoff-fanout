@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
@@ -130,12 +131,18 @@ def derive_task_focus(
     layouts the engine writes — singlepane first, then worktree.
 
     STRICTLY ADDITIVE (wrong-desktop 2026-07-15): the singlepane probe runs FIRST and unchanged, so
-    every dispatch that resolved before resolves to the SAME path (zero behavior delta); the worktree
-    probe only runs where the derivation previously returned ``None`` (a miss → omitted
+    every dispatch that resolved before resolves to the SAME path (zero behavior delta); the later
+    probes only run where the derivation previously returned ``None`` (a miss → omitted
     ``SPAWNER_FOCUS`` → static-map fallback → wrong desktop). Ordering also keeps the legacy winner on
-    the pathological both-layouts-exist case rather than silently re-pointing an established anchor.
-    NEVER raises."""
-    return derive_singlepane_focus(home, project, task) or _derive_worktree_focus(cfg, project, task)
+    the pathological multiple-layouts-exist case rather than silently re-pointing an established anchor.
+    NEVER raises.
+
+    LIVENESS-BLIND by contract (anchor-liveness 2026-07-16): this returns the FIRST layout that exists
+    as a file, which may be a workspace no live window holds. Callers that need the anchor to be
+    ROUTABLE must arbitrate by liveness — see :func:`resolve_spawner_focus_path`, which consumes
+    :func:`_task_focus_candidates` (the full ordered list this collapses to its head)."""
+    cands = _task_focus_candidates(cfg, home, project, task)
+    return cands[0] if cands else None
 
 
 # ── mp-locate-return Part A / 去程 (2026-06-14 / sw-coord-p22 AUDITED-SPEC §1): self-report the
@@ -368,26 +375,162 @@ def log_anchor_dead_window(
         pass
 
 
-def _observe_resolved(
-    rp: str,
+# ── anchor liveness (2026-07-16 / sw-anchor-liveness-p84) — 注册值=快照, 活持有者=实况 ─────────────
+# ``cache-not-live-source`` applied to anchor resolution. The engine DERIVES the coordinator's
+# workspace from ``(project, task)`` via layout templates and returns the first template that EXISTS
+# AS A FILE — but "a file exists at the path the registry implies" is a SNAPSHOT, not the live truth.
+# A coordinator window is born from one of THREE producers while the derivation knew only the TWO the
+# engine itself writes, so the third — ``dx-spawn --coordinator``'s out-of-tree ``$TMPDIR`` workspace —
+# was structurally invisible: the engine wrote a singlepane sidecar NO window ever opened, derived it,
+# and shipped that REAL-BUT-DEAD path as ``SPAWNER_FOCUS``. ``code-router.sh``'s exact-title precheck
+# then finds no such window → ANCHOR-MISS → static desktop map → the worker is born on the wrong
+# desktop, with the resolution having "succeeded".
+#
+# TWO HALVES, both required — either alone is a no-op (sw-anchor-liveness-p84 §candidate analysis):
+#   * ADD the missing candidate (:func:`_derive_dx_coord_focus`) — else the live workspace is not in
+#     the candidate set at all and there is nothing to select;
+#   * ARBITRATE by liveness (:func:`_workspace_has_live_window`) — else picking among 3 templates is
+#     just a bigger guess. Merely REJECTING a dead anchor resolves ``None`` → the SAME static-map
+#     fallback → the SAME wrong desktop = zero improvement.
+#
+# TIGHTENING-ONLY + FAIL-SAFE, by construction (see :func:`resolve_spawner_focus_path`): candidates are
+# yielded in the LEGACY order, so the FIRST one is exactly today's answer; the resolver deviates ONLY
+# when that legacy winner is PROVABLY dead, and an unprobeable host (no lsof / timeout) degrades to
+# today's answer rather than to a new failure mode. An all-dead resolve still returns the legacy
+# answer (never ``None``): ``None`` would feed Step-4's fail-closed machinery and could BLOCK the
+# dispatch — 「宁可开错桌面也不能不开窗」.
+
+
+def _derive_dx_coord_focus(task: str) -> str | None:
+    """Derive a coordinator's OWN workspace for the THIRD layout — the out-of-tree
+    ``dx-spawn --coordinator`` one, which the ENGINE writes nothing for and (pre-fix) knew nothing of.
+
+    A coordinator window's workspace comes from one of THREE producers::
+
+        singlepane: <home>/<proj>/singlepane/<task>.handoff.code-workspace   ← derive_singlepane_focus
+        worktree:   <worktrees_root>/<task>/.handoff.code-workspace          ← _derive_worktree_focus
+        dx-spawn:   $TMPDIR/dx-coord-<task>.handoff.code-workspace           ← THIS (dx-spawn-session.sh:400)
+
+    Field-proven on sw-coord-p84 (2026-07-16): the engine's registered
+    ``<home>/handoff-fanout/singlepane/sw-coord-p84.handoff.code-workspace`` has ZERO holders, while
+    the coordinator's REAL window holds ``$TMPDIR/dx-coord-sw-coord-p84.handoff.code-workspace``
+    (PID 2991) — and every worker dispatched from it carried the DEAD path as ``SPAWNER_FOCUS``
+    (observed in this very worker's inherited ``$HANDOFF_SPAWNER_FOCUS``). Both files are for the SAME
+    task; they differ only by producer.
+
+    Reading this layout is NOT a new cross-repo coupling: :func:`validate_spawner_focus` already trusts
+    the temp dir as an allowed root *precisely because* «``dx-spawn --coordinator`` writes its
+    out-of-tree WS_FILE» there — this makes the derivation aware of a path the security gate was
+    already written for. hf remains the only side changed (dharmaxis is read-only here).
+
+    Returns the path only when it EXISTS as a regular file; the caller re-validates through
+    :func:`validate_spawner_focus` (single security boundary — derivation never bypasses the gate).
+    Module-level seam because it reads the machine's REAL ``$TMPDIR``, which a tmp ``$HANDOFF_HOME``
+    does NOT isolate (conftest autouse pins it off; dedicated tests re-set it). NEVER raises."""
+    if not task:
+        return None
+    try:
+        p = os.path.join(tempfile.gettempdir(), f"dx-coord-{task}.handoff.code-workspace")
+    except Exception:
+        return None
+    return p if os.path.isfile(p) else None
+
+
+def _probe_live(ws_path: str) -> bool | None:
+    """:func:`_workspace_has_live_window` behind the module's NEVER-raises contract: ``True`` / ``False``
+    / ``None`` (unknown), where an EXCEPTION is unknown.
+
+    The probe is the one part of resolution that runs a subprocess and the one seam tests/conftest
+    replace, so it is also the one place an unexpected raise could escape and break a dispatch — a
+    fail-open violation (a UX hint must NEVER block a spawn). Collapsing a raise to ``None`` keeps a
+    broken probe merely uninformative: the resolver then returns the legacy candidate, i.e. exactly the
+    pre-fix behavior."""
+    try:
+        got = _workspace_has_live_window(ws_path)
+    except Exception:
+        return None
+    return got if got is None or isinstance(got, bool) else None
+
+
+def _task_focus_candidates(
+    cfg: _config.Config, home: str | os.PathLike[str], project: str, task: str
+) -> list[str]:
+    """Every EXISTING workspace a coordinator's ``(project, task)`` could name, across all THREE
+    layouts, in LEGACY-FIRST order (singlepane → worktree → dx-spawn out-of-tree).
+
+    Ordering is load-bearing: the singlepane probe ran first and alone before liveness existed, so
+    keeping it first means the resolver's pick is BYTE-IDENTICAL to today whenever the legacy winner is
+    live (or unprobeable) — the extra layouts can only ever win a slot the legacy answer forfeited by
+    being provably dead. NEVER raises (each derive is independently fail-open)."""
+    return [
+        p
+        for p in (
+            derive_singlepane_focus(home, project, task),
+            _derive_worktree_focus(cfg, project, task),
+            _derive_dx_coord_focus(task),
+        )
+        if p
+    ]
+
+
+def _ordered_focus_candidates(
+    cwd: str | os.PathLike[str],
     *,
+    cfg: _config.Config,
     home: str | os.PathLike[str] | None,
     project: str | None,
-    tier: str,
-) -> str:
-    """Pass ``rp`` through UNCHANGED, recording it when it anchors a workspace no live window holds.
+    self_task: str | None,
+) -> Iterator[tuple[str, str]]:
+    """Yield every ``(validated_realpath, tier_label)`` the three tiers can name, in the tier order the
+    pre-fix resolver used — so the FIRST item yielded is EXACTLY what that resolver returned.
 
-    Identity function by contract — the resolution result must NOT depend on the probe (a probe that
-    said "dead" still returns the anchor; only the log changes). Needs ``home``/``project`` to place
-    the log; without them it is a pure pass-through. NEVER raises."""
-    if not home or not project:
+    LAZY on purpose: Tier-3 runs the shared session-role resolver (a filesystem scan), so it must not be
+    evaluated unless every earlier candidate was already proven dead. Consuming only the first item is
+    therefore byte-equivalent, in work done AND in result, to the pre-fix tier chain.
+
+    De-duplicates by realpath: two tiers can legitimately name the SAME workspace (e.g. a worktree
+    coordinator whose cwd IS its worktree and who also self-reports that task), and re-probing an
+    identical path would only burn a second ``lsof`` to reach the same verdict. NEVER raises — each
+    derive/validate step is independently fail-open, matching the module contract."""
+    seen: set[str] = set()
+
+    def _fresh(rp: str | None) -> str | None:
+        if not rp or rp in seen:
+            return None
+        seen.add(rp)
         return rp
-    try:
-        if _workspace_has_live_window(rp) is False:
-            log_anchor_dead_window(home=home, project=project, ws_path=rp, tier=tier)
-    except Exception:
-        pass
-    return rp
+
+    # Tier 1 — WORKTREE cwd.
+    cand = os.path.join(str(cwd), ".handoff.code-workspace")
+    if os.path.isfile(cand):
+        rp = validate_spawner_focus(cand, cfg=cfg)
+        if rp and _tier1_cwd_belongs_to_project(rp, cfg=cfg, project=project):
+            if _fresh(rp):
+                yield rp, "tier1-worktree-cwd"
+
+    # Tier 2 — SINGLEPANE / explicit ``--self-task`` (all three layouts, legacy order).
+    if home and project and self_task:
+        for ws in _task_focus_candidates(cfg, home, project, self_task):
+            rp = validate_spawner_focus(ws, cfg=cfg)
+            if rp and _fresh(rp):
+                yield rp, "tier2-self-task"
+
+    # Tier 3 — SESSION IDENTITY (spawn-unification Step 2): neither an explicit anchor, a same-project
+    # worktree cwd (Tier-1), nor a ``--self-task`` (Tier-2) resolved — the rf/sf root cause «协调员 dump
+    # 一个 worker 却没带中枢身份». Auto-derive the DISPATCHING coordinator's OWN ``(project, task)`` from
+    # the shared session-role resolver and reconstruct ITS workspace. Uses the coordinator's OWN project
+    # (from the resolver, NOT the target ``project``), so a cross-project dispatch resolves too. The
+    # derives re-ground the identity against ``home`` (= cfg.home) before the SAME validate gate, so a
+    # foreign/stale identity with no workspace under this home yields nothing. The
+    # ``_derive_self_from_session`` seam is module-level (conftest neutralizes it for suite hermeticity).
+    if home:
+        derived = _derive_self_from_session(cwd)
+        if derived:
+            coord_project, coord_task = derived
+            for ws in _task_focus_candidates(cfg, home, coord_project, coord_task):
+                rp = validate_spawner_focus(ws, cfg=cfg)
+                if rp and _fresh(rp):
+                    yield rp, "tier3-session-id"
 
 
 def resolve_spawner_focus_path(
@@ -422,36 +565,47 @@ def resolve_spawner_focus_path(
 
     Each candidate is re-validated by ``validate_spawner_focus`` (realpath + ``.handoff.code-workspace``
     suffix + allowed-root) before return, so a path outside the trusted roots is dropped (``None``),
-    never written verbatim into the worker ``.uri``."""
-    cand = os.path.join(str(cwd), ".handoff.code-workspace")
-    if os.path.isfile(cand):
-        rp = validate_spawner_focus(cand, cfg=cfg)
-        if rp and _tier1_cwd_belongs_to_project(rp, cfg=cfg, project=project):
-            return _observe_resolved(rp, home=home, project=project, tier="tier1-worktree-cwd")
-    if home and project and self_task:
-        sidecar_ws = derive_task_focus(cfg, home, project, self_task)
-        if sidecar_ws:
-            rp = validate_spawner_focus(sidecar_ws, cfg=cfg)
-            if rp:
-                return _observe_resolved(rp, home=home, project=project, tier="tier2-self-task")
-    # Tier 3 — SESSION IDENTITY (spawn-unification Step 2): neither an explicit anchor, a same-project
-    # worktree cwd (Tier-1), nor a ``--self-task`` (Tier-2) resolved — the rf/sf root cause «协调员 dump
-    # 一个 worker 却没带中枢身份». Auto-derive the DISPATCHING coordinator's OWN ``(project, task)`` from
-    # the shared session-role resolver and reconstruct ITS singlepane workspace. Uses the coordinator's
-    # OWN project (from the resolver, NOT the target ``project``), so a cross-project dispatch resolves
-    # too. ``derive_singlepane_focus`` re-grounds the identity against ``home`` (= cfg.home) before the
-    # SAME validate gate, so a foreign/stale identity with no sidecar under this home → ``None``. The
-    # ``_derive_self_from_session`` seam is module-level (conftest neutralizes it for suite hermeticity).
-    if home:
-        derived = _derive_self_from_session(cwd)
-        if derived:
-            coord_project, coord_task = derived
-            sidecar_ws = derive_task_focus(cfg, home, coord_project, coord_task)
-            if sidecar_ws:
-                rp = validate_spawner_focus(sidecar_ws, cfg=cfg)
-                if rp:
-                    return _observe_resolved(rp, home=home, project=project, tier="tier3-session-id")
-    return None
+    never written verbatim into the worker ``.uri``.
+
+    LIVENESS ARBITRATION (anchor-liveness 2026-07-16): a tier can derive a path that EXISTS as a file
+    yet that NO live window holds (the ``dx-spawn --coordinator`` shape — see
+    :func:`_derive_dx_coord_focus`), and such an anchor routes the worker to the WRONG desktop while
+    reporting success. So candidates are walked in LEGACY order and the first one a live window
+    actually HOLDS wins. The deviation from the pre-fix resolver is confined to one case — the legacy
+    winner is PROVABLY dead AND a later candidate is PROVABLY live:
+
+      * legacy winner live, or unprobeable (``None`` = no lsof / timeout / odd host) → returned
+        immediately, exactly as before (the normal engine-spawned coordinator, whose registered path IS
+        the live one, pays ONE probe and takes the same fast path);
+      * legacy winner provably dead → keep walking; a later live candidate wins (THE FIX);
+      * every candidate provably dead → return the LEGACY winner anyway (never ``None``) and record it
+        via :func:`log_anchor_dead_window`. Returning ``None`` here would be strictly WORSE than the
+        status quo: it feeds Step-4's fail-closed machinery, which can turn a wrong-desktop annoyance
+        into a REFUSED dispatch — 「宁可开错桌面也不能不开窗」 (``code-router.sh`` 绝不阻断开窗).
+
+    Probing is LAZY: it stops at the first live candidate, so a healthy dispatch costs exactly ONE
+    ``lsof`` (~0.3s measured, on a path that runs once per spawned window) and only a broken one — which
+    today lands on the wrong desktop regardless — walks further."""
+    fallback: tuple[str, str] | None = None  # the LEGACY answer (first candidate), for the all-dead case
+    for rp, tier in _ordered_focus_candidates(
+        cwd, cfg=cfg, home=home, project=project, self_task=self_task
+    ):
+        if fallback is None:
+            fallback = (rp, tier)
+        # `is not False` — live (True) AND unprobeable (None, incl. a probe that RAISED) both accept, so
+        # an lsof-less/odd host degrades to the pre-fix answer instead of to a new failure mode. Only a
+        # PROVEN dead anchor is skipped.
+        if _probe_live(rp) is not False:
+            return rp
+    if fallback is None:
+        return None
+    # Every candidate was PROVEN dead → hand back the legacy answer (the jump will fail and
+    # code-router.sh will fall back to the static map, exactly as today) but make the event VISIBLE.
+    # No re-probe: the walk above already established this path's verdict.
+    rp, tier = fallback
+    if home and project:
+        log_anchor_dead_window(home=home, project=project, ws_path=rp, tier=tier)
+    return rp
 
 
 # ── spawn-unification Step 4 (2026-06-22 / sw-s4-impl) — fail-closed machinery ──────────────────

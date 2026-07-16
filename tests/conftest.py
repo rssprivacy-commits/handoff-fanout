@@ -80,13 +80,24 @@ def neutralize_spawner_self_report(monkeypatch: pytest.MonkeyPatch) -> None:
     wrong-desktop 故障线 2 (2026-07-15): the resolver's dead-window probe (``_workspace_has_live_window``
     → an ``lsof`` subprocess per resolve) is pinned to ``None`` (= unknown → never logs) so the suite
     neither shells out once per spawn/dump test nor lets a tmp workspace's real holder state leak into
-    assertions. Dedicated probe tests re-set this seam (which wins, running after).
+    assertions. Dedicated probe tests re-set this seam (which wins, running after). Pinning it to
+    ``None`` (unknown) ALSO keeps the anchor-liveness resolver on its pre-fix answer (unknown → the
+    legacy candidate wins), so every pre-existing expectation stays valid unchanged.
+
+    anchor-liveness (2026-07-16): the THIRD layout probe (``_derive_dx_coord_focus`` →
+    ``$TMPDIR/dx-coord-<task>.handoff.code-workspace``) is pinned OFF because it reads the machine's
+    REAL temp dir, which a tmp ``$HANDOFF_HOME`` does NOT isolate — a live ``dx-spawn --coordinator``
+    workspace whose task merely COLLIDES with a test's task id would otherwise leak in as a candidate
+    (the machine really does carry e.g. ``dx-coord-erp-dev-coord-128…`` while the suite uses
+    ``erp-dev-coord-127``). Dedicated layout tests re-set this seam to a tmp path (which wins, running
+    after).
     """
     from handoff_fanout import spawner_focus as _sf
 
     monkeypatch.setattr(_sf, "resolve_spawner_focus_path", lambda *a, **k: None)
     monkeypatch.setattr(_sf, "_derive_self_from_session", lambda *a, **k: None)
     monkeypatch.setattr(_sf, "_workspace_has_live_window", lambda *a, **k: None)
+    monkeypatch.setattr(_sf, "_derive_dx_coord_focus", lambda *a, **k: None)
 
 
 @pytest.fixture
