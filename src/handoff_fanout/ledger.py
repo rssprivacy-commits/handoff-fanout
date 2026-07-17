@@ -968,6 +968,14 @@ def _read_epoch(home: Path, project: str) -> int:
 # wrongly claim it, and "ack.singlepane_busy.txt" before a hypothetical bare ".txt".
 
 _QUEUE_TASK_SUFFIXES = (".BLOCKED.md", ".md", ".uri", ".singlepane", ".done", ".heartbeat")
+# Cross-project INBOX delivery (e.g. dharmaxis 中枢 directly writes queue/INBOX-from-*.md:
+# a cross-project message inbox, NOT a handoff task — no .uri, not produced by any handoff
+# write path → the ledger has no create event for it). Such a file happens to land in queue/ and
+# match the {task}.md shape, but it is NOT a task sidecar — it must not be reverse-parsed
+# into a task, or verify treats it as some task's queue.md → permanent unexplained `extra`
+# → DEGRADED, poisoning the sweep alarm channel (C0). Prefix tuple; add a new external
+# delivery prefix here if the cross-project inbox convention grows one.
+_EXTERNAL_DELIVERY_PREFIXES = ("INBOX-",)
 _ACK_TASK_SUFFIXES = (
     ".reclaim_ack.json",  # 1b-3: §6c node-written sidecars (longest first, no overlap)
     ".host_pid.json",
@@ -1006,6 +1014,10 @@ def _enumerate_tasks(home: Path, project: str) -> set[str]:
     if queue_dir.is_dir():
         for p in queue_dir.iterdir():
             if not p.is_file() or _is_transient_tmp(p.name):
+                continue
+            # External cross-project deliveries (INBOX-*) are not task sidecars — skip
+            # before the suffix match so they never manufacture a phantom task (C0).
+            if p.name.startswith(_EXTERNAL_DELIVERY_PREFIXES):
                 continue
             for suffix in _QUEUE_TASK_SUFFIXES:
                 if p.name.endswith(suffix):

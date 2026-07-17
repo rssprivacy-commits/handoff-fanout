@@ -1322,6 +1322,22 @@ def test_enumerate_tasks_ignores_atomic_replace_temp_residue(tmp_path: Path) -> 
     assert ledger._enumerate_tasks(home, project) == set()
 
 
+def test_enumerate_tasks_ignores_external_inbox_delivery(tmp_path: Path) -> None:
+    # A cross-project INBOX delivery (e.g. dharmaxis 中枢 writes queue/INBOX-from-*.md
+    # directly) is NOT a task sidecar — no .uri, no handoff write path, so the ledger has
+    # no event for it. It just happens to land in queue/ and match the {task}.md shape;
+    # reverse-parsing it into a task makes verify flag it as an unexplained queue.md
+    # `extra` forever → DEGRADED, poisoning the sweep alarm (C0). A real sibling task in
+    # the same dir must still be discovered.
+    home = tmp_path / "handoff"
+    project = "demo"
+    queue_dir = home / project / "queue"
+    queue_dir.mkdir(parents=True)
+    (queue_dir / "INBOX-from-x-y.md").write_text("cross-project message", encoding="utf-8")
+    (queue_dir / "sw-real.md").write_text("real task sidecar", encoding="utf-8")
+    assert ledger._enumerate_tasks(home, project) == {"sw-real"}
+
+
 def test_verify_all_reports_per_task_and_aggregates_summary_by_kind(tmp_path: Path) -> None:
     home = tmp_path / "handoff"
     project = "demo"
@@ -1369,6 +1385,33 @@ def test_verify_all_summary_flags_any_degraded_across_tasks(tmp_path: Path) -> N
     assert summary["ok"] == 1
     assert summary["degraded"] == 1
     assert summary["any_degraded"] is True
+
+
+def test_verify_all_not_degraded_by_external_inbox_delivery(tmp_path: Path) -> None:
+    # Reverse of test_verify_all_summary_flags_any_degraded_across_tasks: an external
+    # cross-project INBOX delivery sitting in queue/ (bytes on disk, zero ledger history,
+    # and never any) must NOT drive the project's verify_all summary to any_degraded — it
+    # is not a task sidecar and so not in verify scope at all. Before the _enumerate_tasks
+    # fix it was reverse-parsed into a task whose queue.md kind reported a permanent
+    # `extra` → DEGRADED → any_degraded=True (the C0 sweep-alarm poison).
+    home = tmp_path / "handoff"
+    project = "demo"
+    # one clean, real, fully-ledgered task
+    atomic.atomic_replace(
+        home / project / "ack" / "sw-real.queued",
+        "v1",
+        ledger=_ref(home, project, "sw-real", "ack.queued"),
+    )
+    # the external delivery — no ledger event backs it
+    queue_dir = home / project / "queue"
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    (queue_dir / "INBOX-from-x-y.md").write_text("cross-project message", encoding="utf-8")
+
+    report = ledger.verify_all(home, project)
+
+    assert "INBOX-from-x-y" not in report["tasks"]
+    assert set(report["tasks"]) == {"sw-real"}
+    assert all(not kind["any_degraded"] for kind in report["summary"].values())
 
 
 def test_write_verify_latest_persists_readable_json(tmp_path: Path) -> None:

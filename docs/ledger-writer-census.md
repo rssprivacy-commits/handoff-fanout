@@ -529,6 +529,7 @@ handoff-fanout`**（幂等：有事件史的 relpath 全跳过，只为两新 ki
 |---|---|---|
 | `*.handoff.code-workspace`（singlepane `ws_file` / worktree `cws`） | `dump.py:641`（`write_text`）/ `spawn.py:498`（`atomic_replace`）/ `spawn.py:313`（`unlink`，`_rollback`） | 这是 VS Code 编辑器读的**载荷文件**，不是 watchdog/闸解析的协议判定 sidecar（AC-1 的「sidecar 变更事件」指协议状态，不指编辑器 payload）。unlink 调用点仍按 §2 规则迁移到 `ledger_unlink()`（facade 统一），但传 `ledger=None`——即「migrate 调用点」与「migrate 语义」分开处理。 |
 | `_recovery/orphans-<ts>.json` | `dump.py:2166`（`write_text`） | **跨项目全局文件**（`handoff_root() / "_recovery"`，不挂在任何单一 `<project>/`），不吻合本账本「每项目一本」的模型；且是操作员触发的诊断快照，非协议状态。留作 uncovered，不建 facade 调用。 |
+| `queue/INBOX-*`（跨项目 INBOX 投递，如 dharmaxis 中枢直投 `queue/INBOX-from-*.md`） | `ledger.py` `_enumerate_tasks`（queue 枚举循环）按常量 `_EXTERNAL_DELIVERY_PREFIXES = ("INBOX-",)` 排除 | **不是 task sidecar**：跨项目消息收件箱，无 `.uri`、不经任何 handoff 写路径 → 账本天然无 create 事件。它恰好落 `queue/` 且匹配 `{task}.md` 形状，若被 `_enumerate_tasks` 反推成 task，`verify` 会把它当某 task 的 `queue.md` → 永久 `extra` → DEGRADED，毒化 sweep 告警通道（C0）。故 `_enumerate_tasks` 明确排除、**不计入 verify scope**（`verify_all` × `baseline` 同源 `_enumerate_tasks`，一处排除双处生效）。前缀元组可扩展；无 `INBOX-` 开头的真 task（task id 由 spawn 生成，命名 `sw-*`/`dx-*`/`dump-*`），故不误伤。`_scan_actual` 无需对称改动——它按 `_KIND_FILE` 模板对**给定 task** 精确取样（非前缀/glob），任何真 task 的 `{task}.md` 探测都不会命中 INBOX 文件名。 |
 
 ## 2. `atomic_replace` temp 路径归一化规则（verify 实况扫描必须遵守）
 
