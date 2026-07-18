@@ -146,6 +146,7 @@ _FUNCTIONAL_ANCHORS = (
     # §0.5 retrieval-pull
     "§0.5 retrieval-pull",
     "--predecessor-lesson-backref",
+    "--predecessor-lesson-backref-file",  # R2: the JSON-array batch form (was dropped, restored)
     "no_novel_lesson_attested",
     ".retrieval-pull-enforce-off",
     # §0.6 closeout / §0.9 closure

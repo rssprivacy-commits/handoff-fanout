@@ -180,7 +180,7 @@ fi
 ```bash
 ls "$HOME/.claude/projects/-Users-chenmingzhong-Projects-{project}/memory"/lesson-*.md 2>/dev/null | tail -3
 ```
-2. 每条 lesson 产一条结构化回引，交棒时折进 audit-close（见 §-1.5）：`--predecessor-lesson-backref <lesson>=applied` / `=superseded:<new>` / `=not_relevant:<原因>`（即 已应用 / 已被取代 / 不相关）。真无新课 → `--lesson-disposition no_novel_lesson_attested:<诚实理由>`（禁当偷懒旁路）。
+2. 每条 lesson 产一条结构化回引，交棒时折进 audit-close（见 §-1.5）：`--predecessor-lesson-backref <lesson>=applied` / `=superseded:<new>` / `=not_relevant:<原因>`（即 已应用 / 已被取代 / 不相关）·多条可用 `--predecessor-lesson-backref-file <backref.json>` 批量。真无新课 → `--lesson-disposition no_novel_lesson_attested:<诚实理由>`（禁当偷懒旁路）。
 3. **enforce 硬闸**（项目在 `retrieval_pull_enforce_projects` 内时）：active 交棒缺回引且缺 no_novel_lesson_attested → dump 拒 (`ERR-RETRY`)、不产 artifact。default-OFF；一键回滚 `touch $HANDOFF_HOME/{project}/.retrieval-pull-enforce-off`。
 
 ## §0.6 closeout obligations — 交棒前记录复盘义务向量 (warn-mode / DEFAULT-OFF)
