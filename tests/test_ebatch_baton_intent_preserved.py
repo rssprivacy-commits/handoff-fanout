@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -38,7 +39,6 @@ from pathlib import Path
 import pytest
 
 from handoff_fanout import codex_audit
-from handoff_fanout import config as _config
 from handoff_fanout import dump, handoff_precheck, retro_gate, templates
 
 PROJECT = "demo"
@@ -302,18 +302,39 @@ def test_success_terminal_transition_done_removes_uri(handoff_home, workspace):
 # ═══ 3b. failure behaviour paths (the gates still BITE after the prose was cut) ════════════════
 
 
+def _extract_section0_bash() -> str:
+    """Pull the first ```bash``` block under §0 out of the converged baton (the audit-check the
+    session runs at开张). CV-1: assert the block was found so a template edit that dropped the §0
+    bash surfaces as a clear failure (crash = fail-closed, but the message names the cause)."""
+    baton = _render_baton(project=PROJECT, task=TASK)
+    seg = baton[baton.index("## §0 上任审计"):]
+    m = re.search(r"```bash\n(.*?)```", seg, re.DOTALL)
+    assert m, "§0 lost its bash block — the audit-check is no longer executable"
+    return m.group(1)
+
+
+def _run_section0_bash(block: str, fake_home: Path) -> str:
+    """Run the extracted §0 bash under a controlled HOME. TS-2: prepend jq's real dir to PATH
+    (matching the skipif's full-PATH ``which``) so a homebrew-only-jq machine does not false-RED
+    on a subprocess PATH that lacked it."""
+    jq_dir = os.path.dirname(shutil.which("jq") or "/usr/bin/jq")
+    r = subprocess.run(
+        ["/bin/bash", "-c", block],
+        env={"HOME": str(fake_home), "PATH": f"{jq_dir}:/usr/bin:/bin"},
+        capture_output=True, text=True, timeout=30,
+    )
+    return r.stdout + r.stderr
+
+
 @pytest.mark.skipif(shutil.which("jq") is None, reason="§0 audit-check bash needs jq")
-def test_failure_forced_mismatch_stops_via_section0_bash(handoff_home, workspace, tmp_path):
+def test_failure_forced_mismatch_stops_via_section0_bash(tmp_path):
     """Failure ①: FORCED-follow-up mismatch → §0 STOPS. Behaviour-verify by EXTRACTING the §0
     audit-check bash the converged baton emits and RUNNING it against a crafted old_ready whose
     ``next_session_forced_task`` ≠ this task — the block must print the ⛔ stop signal. The paired
-    match-case (forced == task) must NOT print it. Proves the mechanical §0 check survived the
-    prose cut and still halts a coordinator that skipped its owed audit follow-up."""
-    baton = _render_baton(project=PROJECT, task=TASK)
-    # first ```bash block under §0 = the audit-check
-    seg = baton[baton.index("## §0 上任审计"):]
-    block = re.search(r"```bash\n(.*?)```", seg, re.DOTALL).group(1)
-
+    match-case (forced == task) must NOT print it AND must show the happy-path ✅ line (guards
+    against a branch-inversion regression). Proves the mechanical §0 check survived the prose cut
+    and still halts a coordinator that skipped its owed audit follow-up."""
+    block = _extract_section0_bash()
     fake_home = tmp_path / "fake-home"
     ack = fake_home / ".claude-handoff" / PROJECT / "ack"
     precheck = fake_home / ".claude-handoff" / PROJECT / "precheck"
@@ -329,21 +350,38 @@ def test_failure_forced_mismatch_stops_via_section0_bash(handoff_home, workspace
         (ack / f"{TASK}.old_ready").write_text(
             json.dumps({"next_session_forced_task": forced_task})
         )
-        r = subprocess.run(
-            ["/bin/bash", "-c", block],
-            env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin"},
-            capture_output=True, text=True, timeout=30,
-        )
-        return r.stdout + r.stderr
+        return _run_section0_bash(block, fake_home)
 
     # mismatch → §0 emits the stop signal, tells the session to write BLOCKED, not continue roadmap
     out_mismatch = run_with_forced("some-other-forced-task")
     assert "强制 follow-up" in out_mismatch
     assert "BLOCKED" in out_mismatch
     assert "不继续 roadmap" in out_mismatch or "不继续" in out_mismatch
-    # match → no stop signal (the FORCED == TASK happy case)
+    # match → no stop signal, AND the happy-path ✅ line really fires (anti branch-inversion)
     out_match = run_with_forced(TASK)
     assert "强制 follow-up = " not in out_match
+    assert "✅ 前任 retro evidence 在位 — 可推进 task" in out_match
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="§0 audit-check bash needs jq")
+def test_failure_evidence_absent_stops_via_section0_bash(tmp_path):
+    """Failure ①b (TS-1 — the EVID-absent else branch): run the extracted §0 bash with NO
+    ``precheck/<task>.retro.evidence.json`` present → the else branch must emit the ⛔ stop signal
+    naming the missing evidence + the '不代签' (no proxy-signing) instruction. Proves the converged
+    §0 covers the missing-predecessor-evidence case, not only the FORCED-mismatch case."""
+    block = _extract_section0_bash()
+    fake_home = tmp_path / "fake-home"
+    ack = fake_home / ".claude-handoff" / PROJECT / "ack"
+    ack.mkdir(parents=True)
+    # deliberately DO NOT create precheck/<task>.retro.evidence.json → EVID-absent else branch
+    (ack / f"{TASK}.old_ready").write_text(json.dumps({"next_session_forced_task": TASK}))
+
+    out = _run_section0_bash(block, fake_home)
+    assert "⛔" in out
+    assert "前任无 retro.evidence.json" in out
+    assert "不代签" in out
+    # the happy-path ✅ must NOT fire when evidence is absent (branch is genuinely the else)
+    assert "✅ 前任 retro evidence 在位" not in out
 
 
 def test_failure_missing_evidence_fails_closed(handoff_home, workspace):
@@ -351,7 +389,7 @@ def test_failure_missing_evidence_fails_closed(handoff_home, workspace):
     gate refuses (nonzero, no .uri). The gate is sidecar-driven, so a converged baton with less
     prose still cannot smuggle a successor past a missing evidence file."""
     missing = handoff_home / PROJECT / "precheck" / "does-not-exist.retro.evidence.json"
-    rc, err = _run_dump(workspace, missing)
+    rc, _ = _run_dump(workspace, missing)
     assert rc != 0
     assert not _uri(handoff_home).exists()
 
@@ -363,7 +401,7 @@ def test_failure_tampered_evidence_hash_fails_closed(handoff_home, workspace):
     payload = json.loads(ev.read_text())
     payload["evidence_hash"] = "0" * 64  # break the canonical-hash binding
     ev.write_text(json.dumps(payload))
-    rc, err = _run_dump(workspace, ev)
+    rc, _ = _run_dump(workspace, ev)
     assert rc != 0
     assert not _uri(handoff_home).exists()
 
@@ -420,4 +458,43 @@ def test_control_audit_close_with_closure_completes(handoff_home, workspace, mon
 
     rc = codex_audit.main_audit_close(argv)
     assert rc == 0
+    assert _uri(handoff_home).exists()
+
+
+# ═══ CV-2: the §13.7 retrieval-pull ENFORCE gate, end-to-end ═══════════════════════════════════
+# The §13.7 section this E-batch newly documents backs `dump._run_retrieval_pull_gate`. The gate
+# itself is unchanged (and has a dedicated suite in test_retrieval_pull_gate.py), but anchoring one
+# end-to-end block↔bite here keeps the §0.5 baton guidance → §13.7 doc → gate wiring proven inside
+# the intent-preserved file: an enforce-ON coordinator dump lacking BOTH a backref and the honest
+# no_novel_lesson_attested escape is refused; supplying either passes.
+
+
+def _enforce_config(home):
+    (home / "config.json").write_text(
+        json.dumps({"retrieval_pull_enforce_projects": [PROJECT]}), encoding="utf-8"
+    )
+
+
+def test_retrieval_pull_enforce_blocks_then_passes(handoff_home, workspace):
+    """CV-2: with the project in ``retrieval_pull_enforce_projects`` (no off-switch), a coordinator
+    ACTIVE dump whose evidence carries NEITHER ``predecessor_lesson_backref`` NOR a
+    ``no_novel_lesson_attested`` disposition is REFUSED (EXIT_RETRY / retrieval-pull-no-backref, no
+    .uri) — then the SAME dump with a legal backref passes (rc 0, .uri published)."""
+    _enforce_config(handoff_home)
+
+    # (a) no backref, no attestation → blocked
+    ev = _make_evidence(handoff_home, workspace)
+    rc, err = _run_dump(workspace, ev)
+    assert rc == retro_gate.EXIT_RETRY
+    assert "retrieval-pull-no-backref" in err
+    assert not _uri(handoff_home).exists()
+
+    # (b) supply a legal predecessor-lesson back-reference → passes
+    payload = handoff_precheck.build_evidence(
+        task_id=TASK, project=PROJECT, workspace=workspace, phase0=_p0(), phase1=_p1(),
+        predecessor_lesson_backref=[{"predecessor_lesson": "lesson-x", "disposition": "applied"}],
+    )
+    handoff_precheck.write_evidence(payload, ev)
+    rc2, _ = _run_dump(workspace, ev)
+    assert rc2 == 0
     assert _uri(handoff_home).exists()

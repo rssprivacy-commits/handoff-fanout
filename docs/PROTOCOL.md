@@ -489,6 +489,7 @@ The always-on watchdog (`auto-continue.sh`, launchd/cron tick) drives two runtim
 * `handoff_fanout.spawn_lock` — project spawn mutex (§12).
 * `handoff_fanout.worktree` — worktree isolation + coordinator red-top injection (§11).
 * `handoff_fanout.reclaim` — §6c PID dead-man reclaim state machine (§17).
+* `install/auto-continue.sh` — the launchd watchdog: return-leg + reclaim tick + overdue scanner (§16/§17).
 
 ## 19. Coordination-session operating discipline (§0.7 / §0.8 / §第一步.5 backing)
 
@@ -497,4 +498,3 @@ The always-on watchdog (`auto-continue.sh`, launchd/cron tick) drives two runtim
 * **§0.7 parked-backlog scan (anti-decay).** At开张 a coordinator greps the chain's `open-loops.md` backlog block (`BACKLOG|DONE|owner-gated|parked|待 owner|RESURFACED`) and adjudicates each parked / owner-gated item (still valid / done / dx-handed). A hop with no self-serviceable slice must **not** report "nothing left" — it must surface the owner-gated list explicitly (they are "no autonomous slice *right now*", not "gone"), so the owner sees the whole backlog without relying on memory. Machine-izes the soft "scan the backlog every hop" rule.
 * **§0.8 window placement (Rectangle within-desktop).** The coordinator self-places (right-half) at开张 and places each spawned worker (`--worker-index n`, even→top-left / odd→bottom-left) via `supervisor-monitor/coord-place-window.py` + the already-installed Rectangle. DRY-RUN by default (`--execute` to act); identity is fail-closed (a stable WID → unique title; a non-chain window is HARD-REFUSED). Desktop *assignment* stays with dharmaxis `vscode-spaces` (RED LINE #4 — this tool only reads `winlist`/`goto` and tiles within the current desktop, reversibly via Rectangle "Restore").
 * **§第一步.5 long-running-CLI timeout caveat.** Any potentially-long external CLI (codex / `claude -p` / `gh` / large `curl` / full `pytest`) must be wrapped in `timeout` (default 300s, cap 600s): a single hang freezes the whole session and starves the heartbeat, so this proactive bound complements watchdog mode 6's passive kill (§17 backstop). Self-recursion guard: during a codex audit, mode 6 may mis-kill this session — `touch $HANDOFF_HOME/<project>/STOP_AUTO` first, `rm` after.
-* `install/auto-continue.sh` — the launchd watchdog: return-leg + reclaim tick + overdue scanner (§16/§17).
