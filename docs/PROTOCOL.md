@@ -418,6 +418,16 @@ Authority: `handoff_precheck.CLOSURE_KINDS` + `_validate_closure_attestation` (t
 
 **🔴 Same-trust-domain positioning (`lesson-sw-coord-p58`).** The gate **raises the floor + makes hiding visible**, it does not stop a determined liar in the same trust domain: a session can still declare `release=skip` to dodge the binding. But that is now an **explicit, auditable, successor-challengeable** statement (surfaced into `old_ready`), not a silent default drift — which is exactly the failure mode (默认漂移: "记一笔当完成") this gate is built to treat. A deliberately-rejected stronger trigger — "non-empty `session_commits` ⇒ require closure" — was NOT adopted: it would FP on internal-only commits (refactors / tests / governance) and brick coordination hops. The `release=✅` coupling is the deterministic, FP-free trigger.
 
+### 13.7 The retrieval-pull enforce gate (§0.5 backing · BLOCK-mode · DEFAULT-OFF)
+
+> Source-of-truth for the in-code ref `templates.py` §0.5 (the onboarding baton's retrieval-pull block).
+
+The learning-loop keystone: a soft rule (「读前任的课、用上」) the retro gate cannot reach — the retro gate checks a lesson was *stored*, never that the *next* coordinator *read and used* it (Goodhart). §0.5 of the onboarding baton teaches it; this gate enforces it so sediment bears weight on the successor (experience actually accumulates; the same坑 is not re-stepped). It is the one hard-to-game learning signal — an independent consumer grading the predecessor's sediment.
+
+**The signal.** On its first hand-off a coordinator supplies, folded into the same retro evidence, a per-predecessor-lesson **back-reference** — `--predecessor-lesson-backref <lesson>=applied | superseded:<new> | not_relevant:<reason>` (or a `--predecessor-lesson-backref-file` JSON array). A genuinely routine hop with no new lesson uses the honest escape `--lesson-disposition no_novel_lesson_attested:<reason>` (which, like every `skip`, *requires* a reason — it cannot be a silent checkbox). Both are OPTIONAL conditional-fold vectors (byte-identical when omitted, same invariant as closeout / closure); `dump._write_old_ready` surfaces a present `predecessor_lesson_backref` into `old_ready` for the successor's §0 audit.
+
+**The gate (`dump._run_retrieval_pull_gate`).** BLOCK-mode but **DEFAULT-OFF**: an *active* coordinator hand-off carrying **neither** a `predecessor_lesson_backref` **nor** a `no_novel_lesson_attested` disposition is refused with `ERR-RETRY` (`retrieval-pull-no-backref`) and **no artifacts are written** (fail-closed) — read the predecessor's lesson, record the back-reference (or honestly attest no new lesson), then re-dump. Enablement (`dump._retrieval_pull_enforce_enabled`): ON iff the project (or `"*"`) is in `config.retrieval_pull_enforce_projects` **and** no off-switch sentinel is present. One-key rollback = `$HANDOFF_HOME/<project>/.retrieval-pull-enforce-off` (per-project) or `$HANDOFF_HOME/.retrieval-pull-enforce-off` (fleet-wide).
+
 ## 14. The codex audit gate
 
 > Source-of-truth for the in-code refs `codex_audit.py` / `templates.py` §-1.5 (formerly cited as `codex-audit-gate-spec-draft.md` / `codex-audit-gate-design.md`).
@@ -479,4 +489,12 @@ The always-on watchdog (`auto-continue.sh`, launchd/cron tick) drives two runtim
 * `handoff_fanout.spawn_lock` — project spawn mutex (§12).
 * `handoff_fanout.worktree` — worktree isolation + coordinator red-top injection (§11).
 * `handoff_fanout.reclaim` — §6c PID dead-man reclaim state machine (§17).
+
+## 19. Coordination-session operating discipline (§0.7 / §0.8 / §第一步.5 backing)
+
+> Source-of-truth for three onboarding-baton运行纪律 that are **session behaviours** (machine-nudged prompts / reversible actions), not gate-parsed artifacts. They live in the baton (§0.7 / §0.8 / §第一步.5) and point here for rationale.
+
+* **§0.7 parked-backlog scan (anti-decay).** At开张 a coordinator greps the chain's `open-loops.md` backlog block (`BACKLOG|DONE|owner-gated|parked|待 owner|RESURFACED`) and adjudicates each parked / owner-gated item (still valid / done / dx-handed). A hop with no self-serviceable slice must **not** report "nothing left" — it must surface the owner-gated list explicitly (they are "no autonomous slice *right now*", not "gone"), so the owner sees the whole backlog without relying on memory. Machine-izes the soft "scan the backlog every hop" rule.
+* **§0.8 window placement (Rectangle within-desktop).** The coordinator self-places (right-half) at开张 and places each spawned worker (`--worker-index n`, even→top-left / odd→bottom-left) via `supervisor-monitor/coord-place-window.py` + the already-installed Rectangle. DRY-RUN by default (`--execute` to act); identity is fail-closed (a stable WID → unique title; a non-chain window is HARD-REFUSED). Desktop *assignment* stays with dharmaxis `vscode-spaces` (RED LINE #4 — this tool only reads `winlist`/`goto` and tiles within the current desktop, reversibly via Rectangle "Restore").
+* **§第一步.5 long-running-CLI timeout caveat.** Any potentially-long external CLI (codex / `claude -p` / `gh` / large `curl` / full `pytest`) must be wrapped in `timeout` (default 300s, cap 600s): a single hang freezes the whole session and starves the heartbeat, so this proactive bound complements watchdog mode 6's passive kill (§17 backstop). Self-recursion guard: during a codex audit, mode 6 may mis-kill this session — `touch $HANDOFF_HOME/<project>/STOP_AUTO` first, `rm` after.
 * `install/auto-continue.sh` — the launchd watchdog: return-leg + reclaim tick + overdue scanner (§16/§17).
