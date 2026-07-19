@@ -499,3 +499,55 @@ def test_retrieval_pull_enforce_blocks_then_passes(handoff_home, workspace):
     rc2, _ = _run_dump(workspace, ev)
     assert rc2 == 0
     assert _uri(handoff_home).exists()
+
+
+# ═══ token-set mechanical guard — the complement to hand-maintained _FUNCTIONAL_ANCHORS ═════════
+# _FUNCTIONAL_ANCHORS is hand-maintained and therefore fallible — it is exactly what MISSED the
+# dropped --predecessor-lesson-backref-file (R2, caught only by the pre-push cross-vendor re-audit).
+# This guard removes the human from the loop: it mechanically re-derives EVERY executable token the
+# baton emits and asserts a frozen golden set survives. §5.1 (anti-Goodhart) catches "hollow the
+# section but keep the token"; this catches "silently delete the whole token".
+
+# Golden REQUIRED set — the COMPLETE mechanical enumeration of the shipped baton's executable
+# surface (26 --flags + 5 `handoff` subcommands + the coord-place-window.py script call). Frozen
+# on purpose: any future refactor that drops one of these fails here deterministically. Adding a
+# NEW token is fine (superset check) — only DELETION is guarded.
+_REQUIRED_EXECUTABLE_TOKENS = frozenset(
+    {
+        # handoff CLI subcommands — the whole succession/audit chain
+        "handoff precheck", "handoff dump",
+        "handoff audit-run", "handoff audit-disposition", "handoff audit-close",
+        # §-1 / §-1.5 retro + audit dump flags
+        "--task", "--project", "--workspace", "--next", "--status", "--tests",
+        "--retro-evidence", "--mode",
+        "--phase0-status", "--phase1-status",
+        "--audit-mode", "--run-record", "--run-index", "--bypass-file",
+        # §0.5 retrieval-pull flags (incl. the R2-restored batch form)
+        "--predecessor-lesson-backref", "--predecessor-lesson-backref-file",
+        "--lesson-disposition",
+        # §0.6 / §0.9 closeout + closure flags
+        "--closeout-status", "--closure-evidence",
+        # §0.8 window-placement flags + script call
+        "--self", "--slot", "--role", "--worker-index", "--wait", "--execute",
+        "coord-place-window.py",
+        # §第二步 baseline verify flag
+        "--oneline",
+    }
+)
+
+
+def test_baton_executable_token_set_complete():
+    """Token-set mechanical guard: mechanically extract EVERY executable token from the converged
+    baton (`--flags`, `handoff <subcmd>`, the `coord-place-window.py` script call) and assert the
+    extracted set is a SUPERSET of the frozen golden `_REQUIRED_EXECUTABLE_TOKENS`. This is the
+    machine version of "keep all functional anchors" — the exact method that caught R2 — so a
+    future edit that silently deletes any of these tokens fails deterministically, without relying
+    on a human to update the hand-maintained anchor list."""
+    baton = _render_baton(project=PROJECT, task=TASK)
+    flags = set(re.findall(r"--[a-z][a-z0-9-]+", baton))
+    subcmds = set(re.findall(r"handoff [a-z][a-z-]+", baton))
+    scripts = set(re.findall(r"[a-z-]+\.py", baton))
+    extracted = flags | subcmds | scripts
+
+    missing = _REQUIRED_EXECUTABLE_TOKENS - extracted
+    assert not missing, f"converged baton silently dropped executable tokens: {sorted(missing)}"
